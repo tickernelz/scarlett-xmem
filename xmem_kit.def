@@ -1,0 +1,25 @@
+LIBRARY xmem
+EXPORTS
+    XMemAlloc
+    XMemAllocDefault
+    XMemAllocatePhysicalPages
+    XMemFree
+    XMemFreeDefault
+    XMemFreePhysicalPages
+    XMemGetWorkingSetStatistics
+    XMemIsToolsMemAvailable
+    XMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter
+    XMemTransferMemory
+    XMemVirtualAlloc
+    xmem_kit_arena_base
+    xmem_kit_arena_size
+    xmem_kit_is_physical_address
+    xmem_kit_page_of_address
+    xmem_kit_page_size
+    xmem_kit_resolve
+    xmem_kit_stats
+    xmem_kit_window_adopt
+    xmem_kit_window_at
+    xmem_kit_window_count
+    xmem_kit_window_of

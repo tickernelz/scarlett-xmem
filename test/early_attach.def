@@ -1,0 +1,3 @@
+LIBRARY early_attach_dll
+EXPORTS
+    early_attach_result

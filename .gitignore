@@ -1,0 +1,8 @@
+*.exe
+*.dll
+*.a
+build.log
+exports.txt
+imports.txt
+file.txt
+objdump-p.txt
