@@ -15,6 +15,7 @@ EXPORTS
     xmem_kit_alias_flush
     xmem_kit_arena_base
     xmem_kit_arena_size
+    xmem_kit_budget_interval
     xmem_kit_copy_bytes
     xmem_kit_is_physical_address
     xmem_kit_page_of_address
@@ -23,6 +24,10 @@ EXPORTS
     xmem_kit_span_of
     xmem_kit_stats
     xmem_kit_window_adopt
+    xmem_kit_window_adopt_stats
+    xmem_kit_window_adopted_count
     xmem_kit_window_at
     xmem_kit_window_count
     xmem_kit_window_of
+    xmem_kit_window_release
+    xmem_kit_window_release_watch
