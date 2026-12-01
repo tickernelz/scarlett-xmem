@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <memoryapi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef PVOID (WINAPI *FN_VirtualAlloc)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
@@ -12,22 +13,118 @@ typedef PVOID (WINAPI *FN_Resolve)(ULONG_PTR);
 typedef BOOL (WINAPI *FN_WindowOf)(UINT64, void *);
 typedef BOOL (WINAPI *FN_WindowAt)(UINT32, void *);
 typedef UINT32 (WINAPI *FN_WindowCount)(VOID);
+typedef BOOL (WINAPI *FN_WindowAdopt)(UINT64, UINT64);
+typedef UINT32 (WINAPI *FN_AdoptedCount)(VOID);
+typedef BOOL (WINAPI *FN_AdoptStats)(UINT32 *, UINT32 *, UINT32 *, UINT32 *);
+typedef BOOL (WINAPI *FN_Release)(UINT64, UINT64);
+typedef VOID (WINAPI *FN_Released)(UINT64, UINT64);
+typedef BOOL (WINAPI *FN_ReleaseWatch)(FN_Released);
 typedef PVOID (WINAPI *FN_ArenaBase)(VOID);
 typedef SIZE_T (WINAPI *FN_ArenaSize)(VOID);
 typedef VOID (WINAPI *FN_Stats)(void *);
+typedef ULONG_PTR (WINAPI *FN_Flush)(VOID);
+typedef BOOL (WINAPI *FN_CopyBytes)(UINT64 *);
+typedef BOOL (WINAPI *FN_Budget)(UINT64, UINT64);
 
 #define PAGE 0x10000ULL
 #define XMEM_MAPPABLE 0x20ULL
 #define XMEM_32BIT 0x4ULL
 
 typedef struct { UINT64 Base, Size; UINT32 Index, Reserved; } WIN;
-typedef struct { ULONG_PTR Maps, Fills, Unmaps, AliasRefused, OutsideArena, PagesFromReserve, PagesFromPool, WindowsActivated; } STATS;
+typedef struct { ULONG_PTR Maps, Fills, Unmaps, AliasRefused, OutsideArena, PagesFromReserve, PagesFromPool, WindowsActivated, IdentityMaps, AliasMirrors, AliasSyncs, AliasLazyArms, AliasLazyFaults; } STATS;
 
 static int g_checks;
+static UINT64 g_watch_base;
+static UINT64 g_watch_size;
+static int g_watch_calls;
+static VOID WINAPI watch_released(UINT64 base, UINT64 size) { g_watch_base = base; g_watch_size = size; g_watch_calls++; }
 #define CHECK(c, msg) do { if (!(c)) { printf("FAIL %s (line %d, err=%lu)\n", msg, __LINE__, GetLastError()); goto fail; } g_checks++; printf("ok   %s\n", msg); } while (0)
 #define REQUIRE(c, msg) do { if (!(c)) { printf("FAIL %s (line %d)\n", msg, __LINE__); return 2; } } while (0)
 
 static DWORD state_of(PVOID p) { MEMORY_BASIC_INFORMATION m; return VirtualQuery(p, &m, sizeof m) ? m.State : 0; }
+
+static double ms(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER *f) { return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f->QuadPart; }
+
+static void child_say(const char *text) {
+  char wrapped[128];
+  DWORD written = 0;
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  int n = _snprintf(wrapped, sizeof wrapped - 1, "%s\r\n", text);
+  wrapped[sizeof wrapped - 1] = 0;
+  if (n > 0 && out && out != INVALID_HANDLE_VALUE) {
+    DWORD len = (DWORD)lstrlenA(wrapped);
+    WriteFile(out, wrapped, len, &written, NULL);
+  }
+}
+
+static int budget_child(const char *mode) {
+  HMODULE m = LoadLibraryA("xmem.dll");
+  FN_Budget budget;
+  int k;
+  if (!m) { printf("budget child: no xmem.dll\n"); return 3; }
+  budget = (FN_Budget)(void (*)(void))GetProcAddress(m, "xmem_kit_budget_interval");
+  if (!budget) { printf("budget child: no export\n"); return 3; }
+  for (k = 0; k < 8; k++) {
+    UINT64 copied = 256ULL << 10;
+    if (strcmp(mode, "--budget-violate") == 0) copied = 2ULL << 20;
+    if (strcmp(mode, "--budget-alternate") == 0 && (k & 1) == 0) copied = 2ULL << 20;
+    budget(copied, 1);
+  }
+  child_say("budget: child held");
+  return 0;
+}
+
+static void child_log_path(char *out, size_t cap, const char *name) {
+  char temp[MAX_PATH];
+  if (!GetTempPathA(sizeof temp, temp)) temp[0] = 0;
+  _snprintf(out, cap - 1, "%s%s", temp, name);
+  out[cap - 1] = 0;
+}
+
+static int run_child(const char *arg, const char *log_path, DWORD *code) {
+  SECURITY_ATTRIBUTES sa;
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  HANDLE log;
+  char exe[MAX_PATH];
+  char cmdline[MAX_PATH + 64];
+  memset(&sa, 0, sizeof sa);
+  sa.nLength = sizeof sa;
+  sa.bInheritHandle = TRUE;
+  log = CreateFileA(log_path, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (log == INVALID_HANDLE_VALUE) return 0;
+  memset(&si, 0, sizeof si);
+  si.cb = sizeof si;
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  si.hStdOutput = log;
+  si.hStdError = log;
+  memset(&pi, 0, sizeof pi);
+  if (!GetModuleFileNameA(NULL, exe, sizeof exe)) { CloseHandle(log); return 0; }
+  _snprintf(cmdline, sizeof cmdline - 1, "\"%s\" %s", exe, arg);
+  cmdline[sizeof cmdline - 1] = 0;
+  if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { CloseHandle(log); return 0; }
+  WaitForSingleObject(pi.hProcess, 60000);
+  GetExitCodeProcess(pi.hProcess, code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  CloseHandle(log);
+  return 1;
+}
+
+static long file_count(const char *path, const char *needle) {
+  static char buf[65536];
+  FILE *f = fopen(path, "rb");
+  size_t n = 0;
+  long count = 0;
+  const char *p;
+  if (!f) return -1;
+  n = fread(buf, 1, sizeof buf - 1, f);
+  buf[n] = 0;
+  fclose(f);
+  for (p = buf; (p = strstr(p, needle)) != NULL; p++) count++;
+  return count;
+}
 
 static BOOL one_region(PVOID base, SIZE_T size) {
   MEMORY_BASIC_INFORMATION a, b;
@@ -37,14 +134,20 @@ static BOOL one_region(PVOID base, SIZE_T size) {
 }
 
 int main(int argc, char **argv) {
+  if (argc > 1 && strncmp(argv[1], "--budget-", 9) == 0) return budget_child(argv[1]);
   const char *dll = argc > 1 ? argv[1] : "xmem.dll";
   HMODULE m = LoadLibraryA(dll);
   FN_VirtualAlloc va; FN_AllocatePhysicalPages app; FN_MapPhysicalPages mpp; FN_MapScatter mps; FN_FreePhysicalPages fpp; FN_Resolve rs;
-  FN_WindowOf wof; FN_WindowAt wat; FN_WindowCount wcount;
+  FN_WindowOf wof; FN_WindowAt wat; FN_WindowCount wcount; FN_WindowAdopt wadopt; FN_AdoptedCount acount;
+  FN_AdoptStats astats; FN_Release wrelease; FN_ReleaseWatch wwatch;
   PUCHAR res = NULL, res2 = NULL;
   ULONG_PTR pfn[300], n, i;
   WIN w;
   STATS s;
+  char mode[16];
+  DWORD modelen = GetEnvironmentVariableA("XMEM_KIT_ALIAS", mode, sizeof mode);
+  int mirror_mode = modelen > 0 && modelen < sizeof mode && (lstrcmpiA(mode, "mirror") == 0 || lstrcmpiA(mode, "eager") == 0 || lstrcmpiA(mode, "adaptive") == 0);
+  int adaptive_mode = modelen > 0 && modelen < sizeof mode && lstrcmpiA(mode, "adaptive") == 0;
   int rc = 1;
   REQUIRE(m != NULL, "LoadLibrary xmem.dll");
   va = (FN_VirtualAlloc)(void (*)(void))GetProcAddress(m, "XMemVirtualAlloc");
@@ -56,7 +159,12 @@ int main(int argc, char **argv) {
   wof = (FN_WindowOf)(void (*)(void))GetProcAddress(m, "xmem_kit_window_of");
   wat = (FN_WindowAt)(void (*)(void))GetProcAddress(m, "xmem_kit_window_at");
   wcount = (FN_WindowCount)(void (*)(void))GetProcAddress(m, "xmem_kit_window_count");
-  REQUIRE(va && app && mpp && mps && fpp && rs && wof && wat && wcount, "all exports resolve");
+  wadopt = (FN_WindowAdopt)(void (*)(void))GetProcAddress(m, "xmem_kit_window_adopt");
+  acount = (FN_AdoptedCount)(void (*)(void))GetProcAddress(m, "xmem_kit_window_adopted_count");
+  astats = (FN_AdoptStats)(void (*)(void))GetProcAddress(m, "xmem_kit_window_adopt_stats");
+  wrelease = (FN_Release)(void (*)(void))GetProcAddress(m, "xmem_kit_window_release");
+  wwatch = (FN_ReleaseWatch)(void (*)(void))GetProcAddress(m, "xmem_kit_window_release_watch");
+  REQUIRE(va && app && mpp && mps && fpp && rs && wof && wat && wcount && wadopt && acount && astats && wrelease && wwatch, "all exports resolve");
   CHECK(wcount() == 0 && !wat(0, &w), "no active window before anything is mapped");
   CHECK(wof(0, &w) == FALSE, "window_of is FALSE before mapping");
   { PVOID ab = (PVOID)(ULONG_PTR)0; SIZE_T as = 0; FN_ArenaBase fb = (FN_ArenaBase)(void (*)(void))GetProcAddress(m, "xmem_kit_arena_base"); FN_ArenaSize fs = (FN_ArenaSize)(void (*)(void))GetProcAddress(m, "xmem_kit_arena_size");
@@ -86,7 +194,24 @@ int main(int argc, char **argv) {
   res2 = (PUCHAR)va(NULL, 16 * PAGE, 0x42000, XMEM_32BIT, 0x1);
   CHECK(res2 && (ULONG_PTR)res2 < 0x100000000ULL, "second 32-bit reservation");
   CHECK(va(res2, 16 * PAGE, 0x20406000, 0x27, 0x4) == res2, "  replace placeholder (0x27)");
-  CHECK(mpp(res2, 1, pfn) == NULL && GetLastError() == ERROR_NOT_SUPPORTED, "mapping a pfn that is already mapped elsewhere -> NULL ERROR_NOT_SUPPORTED (real alias refused)");
+  if (!mirror_mode) {
+    CHECK(mpp(res2, 1, pfn) == NULL && GetLastError() == ERROR_NOT_SUPPORTED, "mapping a pfn that is already mapped elsewhere -> NULL ERROR_NOT_SUPPORTED (real alias refused)");
+  } else {
+    FN_Flush flush = (FN_Flush)(void (*)(void))GetProcAddress(m, "xmem_kit_alias_flush");
+    STATS st;
+    ULONG_PTR k;
+    int same = 1;
+    CHECK(flush != NULL, "mirror: xmem_kit_alias_flush resolves");
+    for (k = 0; k < PAGE; k++) res[k] = (UCHAR)(k * 7 + 3);
+    CHECK(mpp(res2, 1, pfn) == res2, "mirror: second VA of an already mapped pfn accepted");
+    for (k = 0; k < PAGE; k++) if (res2[k] != res[k]) { same = 0; break; }
+    CHECK(same, "mirror: page read after lazy fill equals the canonical source, 65536 bytes");
+    ((FN_Stats)(void (*)(void))GetProcAddress(m, "xmem_kit_stats"))(&st);
+    printf("     alias arms=%llu lazy faults=%llu\n", (unsigned long long)st.AliasLazyArms, (unsigned long long)st.AliasLazyFaults);
+    res2[11] = (UCHAR)~res2[11];
+    CHECK(flush() >= 1 && res[11] == res2[11], "mirror: flush writes a dirty mirror page back to the canonical page");
+    CHECK(mpp(res2, 1, NULL) == res2, "mirror: unmap the second VA");
+  }
   { PVOID sva[1]; ULONG_PTR sp[1]; sva[0] = res + 5 * PAGE; sp[0] = 0;
     CHECK(mps(sva, 1, sp), "scatter entry 0 = unmap page 5");
     CHECK(rs((ULONG_PTR)pfn[5]) != res + 5 * PAGE, "  page 5 pfn is unmapped now");
@@ -115,6 +240,311 @@ int main(int argc, char **argv) {
     piece[7] = 0x77;
     CHECK(rs((ULONG_PTR)big2[0]) == piece, "resolve(pfn) == piece");
     CHECK(mpp(piece, 752, NULL) == piece && fpp(nb2, big2) && fpp(nb, big), "unmap + free all");
+  }
+  { char bb[32]; DWORD bn = GetEnvironmentVariableA("XMEM_KIT_BENCH_PAGES", bb, sizeof bb);
+    if (bn > 0 && bn < sizeof bb && mirror_mode && !adaptive_mode) {
+      ULONG_PTR np = (ULONG_PTR)strtoul(bb, NULL, 10), got = np, *bp, k;
+      PUCHAR A, B;
+      LARGE_INTEGER f, t0, t1, t2, t3, t4, t5;
+      UINT64 cb0, cb1, cb2;
+      STATS s0, s1, s2;
+      FN_Stats fst = (FN_Stats)(void (*)(void))GetProcAddress(m, "xmem_kit_stats");
+      FN_Flush flush = (FN_Flush)(void (*)(void))GetProcAddress(m, "xmem_kit_alias_flush");
+      FN_CopyBytes cbytes = (FN_CopyBytes)(void (*)(void))GetProcAddress(m, "xmem_kit_copy_bytes");
+      ULONG_PTR mismatch = 0, written = 0;
+      volatile UCHAR sink = 0;
+      QueryPerformanceFrequency(&f);
+      bp = (ULONG_PTR *)malloc((size_t)np * sizeof bp[0]);
+      REQUIRE(bp != NULL && np > 0, "bench: pfn array");
+      CHECK(app(0, &got, bp) && got == np, "bench: allocate the page pool");
+      A = (PUCHAR)va(NULL, np * PAGE, 0x42000, XMEM_32BIT, 0x1);
+      CHECK(A && (ULONG_PTR)A < 0x100000000ULL, "bench: canonical reservation");
+      CHECK(va(A, np * PAGE, 0x20406000, 0x24, 0x4) == A, "bench: canonical span is mappable");
+      QueryPerformanceCounter(&t0);
+      CHECK(mpp(A, np, bp) == A, "bench: map canonical pages");
+      QueryPerformanceCounter(&t1);
+      for (k = 0; k < np; k++) memset(A + k * PAGE, (int)(k & 0xff), (size_t)PAGE);
+      B = (PUCHAR)va(NULL, np * PAGE, 0x42000, XMEM_32BIT, 0x1);
+      CHECK(B && (ULONG_PTR)B < 0x100000000ULL, "bench: mirror reservation");
+      CHECK(va(B, np * PAGE, 0x20406000, 0x24, 0x4) == B, "bench: mirror span is mappable");
+      fst(&s0); cbytes(&cb0);
+      QueryPerformanceCounter(&t2);
+      CHECK(mpp(B, np, bp) == B, "bench: map the second VA (mirror)");
+      QueryPerformanceCounter(&t3);
+      fst(&s1); cbytes(&cb1);
+      QueryPerformanceCounter(&t4);
+      for (k = 0; k < np; k++) sink = (UCHAR)(sink ^ B[k * PAGE]);
+      QueryPerformanceCounter(&t5);
+      fst(&s2); cbytes(&cb2);
+      for (k = 0; k < np; k++) if (memcmp(A + k * PAGE, B + k * PAGE, (size_t)PAGE) != 0) mismatch++;
+      printf("BENCH pages=%llu canonical_map_ms=%.2f mirror_map_ms=%.2f touch_ms=%.2f\n",
+             (unsigned long long)np, ms(t0, t1, &f), ms(t2, t3, &f), ms(t4, t5, &f));
+      printf("BENCH copy_bytes_at_map=%llu copy_bytes_after_touch=%llu\n",
+             (unsigned long long)(cb1 - cb0), (unsigned long long)(cb2 - cb0));
+      printf("BENCH lazy_arms=%llu lazy_faults=%llu faults_per_page=%.3f\n",
+             (unsigned long long)(s2.AliasLazyArms - s0.AliasLazyArms),
+             (unsigned long long)(s2.AliasLazyFaults - s0.AliasLazyFaults),
+             (double)(s2.AliasLazyFaults - s0.AliasLazyFaults) / (double)np);
+      CHECK(mismatch == 0, "bench: every page read back equals its canonical source");
+      for (k = 0; k < 40 && k < np; k++) B[k * PAGE + 5] = (UCHAR)(B[k * PAGE + 5] ^ 0x5a);
+      written = flush();
+      mismatch = 0;
+      for (k = 0; k < 40 && k < np; k++) if (A[k * PAGE + 5] != B[k * PAGE + 5]) mismatch++;
+      printf("BENCH flush_pages=%llu flushed_mismatch=%llu\n", (unsigned long long)written, (unsigned long long)mismatch);
+      CHECK(written == (40 < np ? 40 : np) && mismatch == 0, "bench: flush publishes all 40 dirty mirror pages");
+      CHECK(mpp(B, np, NULL) == B, "bench: unmap the mirror");
+      {
+        PUCHAR C = (PUCHAR)va(NULL, np * PAGE, 0x42000, XMEM_32BIT, 0x1);
+        UINT64 cb3, cb4;
+        STATS s3, s4;
+        LARGE_INTEGER t6, t7, t8;
+        CHECK(C && (ULONG_PTR)C < 0x100000000ULL && va(C, np * PAGE, 0x20406000, 0x24, 0x4) == C, "bench: 40-page mirror reservation");
+        fst(&s3); cbytes(&cb3);
+        QueryPerformanceCounter(&t6);
+        CHECK(mpp(C, np, bp) == C, "bench: map the 40-page case");
+        QueryPerformanceCounter(&t7);
+        for (k = 0; k < 40; k++) sink = (UCHAR)(sink ^ C[k * PAGE]);
+        QueryPerformanceCounter(&t8);
+        fst(&s4); cbytes(&cb4);
+        printf("BENCH40 pages=6720 touched=40 mirror_map_ms=%.2f touch40_ms=%.2f copy_bytes=%llu lazy_faults=%llu\n",
+               ms(t6, t7, &f), ms(t7, t8, &f), (unsigned long long)(cb4 - cb3),
+               (unsigned long long)(s4.AliasLazyFaults - s3.AliasLazyFaults));
+        CHECK(memcmp(A, C, (size_t)PAGE) == 0, "bench: 40-page case reads the canonical bytes");
+        CHECK(mpp(C, np, NULL) == C, "bench: unmap the 40-page case");
+      }
+      CHECK(mpp(A, np, NULL) == A, "bench: unmap the canonical");
+      CHECK(fpp(np, bp), "bench: free the page pool");
+      free(bp);
+    }
+  }
+  { char bb[32]; DWORD bn = GetEnvironmentVariableA("XMEM_KIT_BENCH_PAGES", bb, sizeof bb);
+    ULONG_PTR np = 6720;
+    if (bn > 0 && bn < sizeof bb) { ULONG_PTR v = (ULONG_PTR)strtoul(bb, NULL, 10); if (v) np = v; }
+    if (adaptive_mode && np >= 1024) {
+      ULONG_PTR *bp, got, k, cycle, mismatch;
+      PUCHAR A2, M;
+      LARGE_INTEGER f, t0, t1, t2, t3, t4, t5;
+      STATS sa, sb, sc;
+      UINT64 ca, cb, cc;
+      volatile UCHAR sink = 0;
+      FN_Stats fst = (FN_Stats)(void (*)(void))GetProcAddress(m, "xmem_kit_stats");
+      FN_Flush flush = (FN_Flush)(void (*)(void))GetProcAddress(m, "xmem_kit_alias_flush");
+      FN_CopyBytes cbytes = (FN_CopyBytes)(void (*)(void))GetProcAddress(m, "xmem_kit_copy_bytes");
+      WIN wa, wb;
+      QueryPerformanceFrequency(&f);
+      bp = (ULONG_PTR *)malloc((size_t)np * sizeof bp[0]);
+      CHECK(bp != NULL, "adaptive: pool array");
+      got = np;
+      CHECK(app(0, &got, bp) && got == np, "adaptive: allocate the page pool");
+      A2 = (PUCHAR)va(NULL, np * PAGE, 0x42000, XMEM_32BIT, 0x1);
+      CHECK(A2 && va(A2, np * PAGE, 0x20406000, 0x24, 0x4) == A2, "adaptive: canonical reservation");
+      CHECK(mpp(A2, np, bp) == A2, "adaptive: map the canonical pages");
+      for (k = 0; k < np; k++) memset(A2 + k * PAGE, (int)(k & 0xff), (size_t)PAGE);
+      M = (PUCHAR)va(NULL, np * PAGE, 0x42000, XMEM_32BIT, 0x1);
+      CHECK(M && va(M, np * PAGE, 0x20406000, 0x24, 0x4) == M, "adaptive: mirror reservation");
+      CHECK(wof((UINT64)(ULONG_PTR)A2, &wa), "adaptive: canonical window resolves");
+      printf("     adaptive window canonical=%u np=%llu\n", wa.Index, (unsigned long long)np);
+      for (cycle = 1; cycle <= 3; cycle++) {
+        fst(&sa); cbytes(&ca); QueryPerformanceCounter(&t0);
+        CHECK(mpp(M, np, bp) == M, "dense: map the mirror");
+        if (cycle == 1) {
+          CHECK(wof((UINT64)(ULONG_PTR)M, &wb), "adaptive: mirror window resolves after the first map");
+          printf("     adaptive window mirror=%u base=0x%llx size=%llu\n",
+                 wb.Index, (unsigned long long)wb.Base, (unsigned long long)wb.Size);
+        }
+        QueryPerformanceCounter(&t1); fst(&sb); cbytes(&cb);
+        if (cycle == 1) {
+          CHECK(sb.AliasLazyArms - sa.AliasLazyArms == np, "dense cycle 1 arms every page");
+          CHECK(cb - ca == 0, "dense cycle 1 copies no bytes at map");
+        } else {
+          CHECK(sb.AliasLazyArms == sa.AliasLazyArms, "dense later cycle arms no page");
+          CHECK(cb - ca == (UINT64)np * PAGE, "dense later cycle copies the whole window at map");
+        }
+        mismatch = 0;
+        for (k = 0; k < np; k++) if (memcmp(A2 + k * PAGE, M + k * PAGE, (size_t)PAGE) != 0) mismatch++;
+        CHECK(mismatch == 0, "dense: readback equals the canonical bytes");
+        QueryPerformanceCounter(&t2); fst(&sc); cbytes(&cc);
+        if (cycle == 1) CHECK(sc.AliasLazyFaults - sa.AliasLazyFaults == np, "dense cycle 1 fills every page lazily");
+        else CHECK(sc.AliasLazyFaults == sa.AliasLazyFaults, "dense later cycle faults zero pages");
+        for (k = 0; k < np; k++) memset(M + k * PAGE, (int)((cycle * 37 + k) & 0xff), (size_t)PAGE);
+        QueryPerformanceCounter(&t3);
+        CHECK(flush() == np, "dense: flush publishes the dirty window");
+        QueryPerformanceCounter(&t4);
+        mismatch = 0;
+        for (k = 0; k < np; k++) if (memcmp(A2 + k * PAGE, M + k * PAGE, (size_t)PAGE) != 0) mismatch++;
+        CHECK(mismatch == 0, "dense: canonical holds the written bytes after flush");
+        CHECK(mpp(M, np, NULL) == M, "dense: unmap the mirror");
+        QueryPerformanceCounter(&t5);
+        printf("     dense cycle %llu map_ms=%.2f read_ms=%.2f write_ms=%.2f flush_ms=%.2f unmap_ms=%.2f arms=%llu copy_at_map=%llu\n",
+               (unsigned long long)cycle, ms(t0, t1, &f), ms(t1, t2, &f), ms(t2, t3, &f), ms(t3, t4, &f), ms(t4, t5, &f),
+               (unsigned long long)(sb.AliasLazyArms - sa.AliasLazyArms), (unsigned long long)(cb - ca));
+      }
+      for (cycle = 4; cycle <= 11; cycle++) {
+        CHECK(mpp(M, np, bp) == M, "reprobe: map an eager window");
+        CHECK(mpp(M, np, NULL) == M, "reprobe: unmap an eager window");
+      }
+      for (cycle = 12; cycle <= 14; cycle++) {
+        fst(&sa); cbytes(&ca); QueryPerformanceCounter(&t0);
+        CHECK(mpp(M, np, bp) == M, "sparse: map the mirror");
+        QueryPerformanceCounter(&t1); fst(&sb); cbytes(&cb);
+        CHECK(sb.AliasLazyArms - sa.AliasLazyArms == np, "sparse: arms every page");
+        CHECK(cb - ca == 0, "sparse: copies no bytes at map");
+        for (k = 0; k < 40; k++) { sink = (UCHAR)(sink ^ M[k * PAGE]); M[k * PAGE + 5] = (UCHAR)(M[k * PAGE + 5] ^ 0x5a); }
+        QueryPerformanceCounter(&t2); fst(&sc); cbytes(&cc);
+        CHECK(sc.AliasLazyFaults - sb.AliasLazyFaults == 40, "sparse: fills exactly the 40 touched pages");
+        CHECK(cc - cb == 40ULL * PAGE, "sparse: copies 40 pages");
+        CHECK(flush() == 40, "sparse: flush publishes the 40 dirty pages");
+        QueryPerformanceCounter(&t3);
+        mismatch = 0;
+        for (k = 0; k < 40; k++) if (A2[k * PAGE + 5] != M[k * PAGE + 5]) mismatch++;
+        CHECK(mismatch == 0, "sparse: canonical holds the 40 written bytes");
+        if (cycle < 14) {
+          CHECK(mpp(M, np, NULL) == M, "sparse: unmap the mirror");
+          QueryPerformanceCounter(&t4);
+        }
+        printf("     sparse cycle %llu map_ms=%.2f touch_ms=%.2f flush_ms=%.2f arms=%llu copy_at_map=%llu copy_at_touch=%llu\n",
+               (unsigned long long)cycle, ms(t0, t1, &f), ms(t1, t2, &f), ms(t2, t3, &f),
+               (unsigned long long)(sb.AliasLazyArms - sa.AliasLazyArms), (unsigned long long)(cb - ca), (unsigned long long)(cc - cb));
+      }
+      {
+        ULONG_PTR *bp2 = (ULONG_PTR *)malloc(1024 * sizeof bp2[0]), got2 = 1024, k2;
+        PUCHAR A3, M2;
+        STATS sd, se;
+        UINT64 cd, ce;
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(bp2 != NULL, "flip: pool2 array");
+        CHECK(app(0, &got2, bp2) && got2 == 1024, "flip: allocate 1024 pages");
+        A3 = (PUCHAR)va(NULL, 1024 * PAGE, 0x42000, XMEM_32BIT, 0x1);
+        CHECK(A3 && va(A3, 1024 * PAGE, 0x20406000, 0x24, 0x4) == A3, "flip: canonical2 reservation");
+        CHECK(mpp(A3, 1024, bp2) == A3, "flip: map the canonical2 pages");
+        for (k2 = 0; k2 < 1024; k2++) memset(A3 + k2 * PAGE, (int)(0x40 + (k2 & 0x3f)), (size_t)PAGE);
+        M2 = (PUCHAR)va(NULL, 1024 * PAGE, 0x42000, XMEM_32BIT, 0x1);
+        CHECK(M2 && va(M2, 1024 * PAGE, 0x20406000, 0x24, 0x4) == M2, "flip: mirror2 reservation");
+        A2[100 * PAGE] = 0x5a;
+        CHECK(M[100 * PAGE] == 0x5a, "lazy mirror sees a canonical write made after the map");
+        fst(&sd); cbytes(&cd);
+        CHECK(mpp(M2, 1024, bp2) == M2, "flip: map 1024 lazy pages");
+        for (k2 = 0; k2 < 1024; k2++) sink = (UCHAR)(sink ^ M2[k2 * PAGE]);
+        fst(&se); cbytes(&ce);
+        CHECK(se.AliasLazyFaults - sd.AliasLazyFaults == 1024, "flip: 1024 dense pages filled lazily");
+        CHECK(ce - cd == 1024ULL * PAGE, "flip: 1024 fills copied 64 MiB");
+        CHECK(mpp(M2, 1024, NULL) == M2, "flip: unmap 1024 pages, sample 1024/1024");
+        CHECK(VirtualQuery(M + 5000 * PAGE, &mbi, sizeof mbi) && mbi.Protect == PAGE_NOACCESS, "installed slot keeps PAGE_NOACCESS after the window switches to eager");
+        CHECK(memcmp(M + 5000 * PAGE, A2 + 5000 * PAGE, (size_t)PAGE) == 0, "installed lazy slot still fills from the canonical page");
+        mismatch = 0;
+        for (k = 0; k < np; k++) if (memcmp(A2 + k * PAGE, M + k * PAGE, (size_t)PAGE) != 0) mismatch++;
+        CHECK(mismatch == 0, "sparse: full readback of every page equals the canonical bytes");
+        CHECK(mpp(M, np, NULL) == M, "sparse: unmap the mirror");
+        fst(&sd); cbytes(&cd);
+        CHECK(mpp(M2, 1024, bp2) == M2, "eager: map 1024 pages after the switch");
+        { UCHAR old = A3[3]; A3[3] = (UCHAR)~old; CHECK(M2[3] == old, "eager mirror keeps the bytes copied at map"); A3[3] = old; }
+        fst(&se); cbytes(&ce);
+        CHECK(ce - cd == 1024ULL * PAGE, "eager: copies the whole window at map");
+        CHECK(se.AliasLazyArms == sd.AliasLazyArms, "eager: arms nothing");
+        CHECK(mpp(M2, 1024, NULL) == M2, "eager: unmap the mirror2");
+        CHECK(mpp(A3, 1024, NULL) == A3 && fpp(1024, bp2), "flip: unmap and free the canonical2 pool");
+        free(bp2);
+      }
+      CHECK(mpp(A2, np, NULL) == A2, "adaptive: unmap the canonical pages");
+      CHECK(fpp(np, bp), "adaptive: free the page pool");
+      free(bp);
+    }
+  }
+  {
+    FN_Budget budget = (FN_Budget)(void (*)(void))GetProcAddress(m, "xmem_kit_budget_interval");
+    DWORD code = 0;
+    char violate_log[MAX_PATH], hold_log[MAX_PATH], alternate_log[MAX_PATH];
+    child_log_path(violate_log, sizeof violate_log, "xmem-kit-budget-violate.log");
+    child_log_path(hold_log, sizeof hold_log, "xmem-kit-budget-hold.log");
+    child_log_path(alternate_log, sizeof alternate_log, "xmem-kit-budget-alternate.log");
+    SetEnvironmentVariableA("XMEM_KIT_BUDGET_MB", NULL);
+    SetEnvironmentVariableA("XMEM_KIT_BUDGET_INTERVALS", NULL);
+    REQUIRE(budget != NULL, "budget: export resolves");
+    CHECK(!budget(2048ULL << 20, 1), "budget: off when XMEM_KIT_BUDGET_MB is unset");
+    CHECK(!budget(2048ULL << 20, 0), "budget: off ignores frame-less intervals");
+    SetEnvironmentVariableA("XMEM_KIT_BUDGET_MB", "1");
+    SetEnvironmentVariableA("XMEM_KIT_BUDGET_INTERVALS", "2");
+    CHECK(run_child("--budget-violate", violate_log, &code), "budget: spawn violating child");
+    CHECK(code == 77, "budget: violation exits 77");
+    CHECK(file_count(violate_log, "budget: EXCEEDED copied_per_frame=2097152 limit=1048576 intervals=2") == 1, "budget: one EXCEEDED line carries per-frame, limit, intervals");
+    CHECK(run_child("--budget-hold", hold_log, &code), "budget: spawn under-budget child");
+    CHECK(code == 0 && file_count(hold_log, "budget: child held") == 1, "budget: under-budget child survives");
+    CHECK(file_count(hold_log, "EXCEEDED") == 0, "budget: under-budget child writes no EXCEEDED line");
+    CHECK(run_child("--budget-alternate", alternate_log, &code), "budget: spawn alternating child");
+    CHECK(code == 0 && file_count(alternate_log, "budget: child held") == 1, "budget: non-consecutive intervals do not trip");
+    CHECK(file_count(alternate_log, "EXCEEDED") == 0, "budget: alternating over/under never accumulates");
+    SetEnvironmentVariableA("XMEM_KIT_BUDGET_MB", NULL);
+    SetEnvironmentVariableA("XMEM_KIT_BUDGET_INTERVALS", NULL);
+  }
+  {
+    UINT32 a0 = acount();
+    UINT64 at;
+    PVOID piece = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    PVOID held = VirtualAlloc(NULL, 4 * PAGE, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(piece && held, "adopt: a committed private region and a reserved-only region exist");
+    at = (UINT64)(ULONG_PTR)piece;
+    CHECK(acount() == a0, "adopt: the count starts at the current occupancy");
+    CHECK(!wadopt(at + PAGE, 4 * PAGE), "adopt: an address inside an allocation but not at its AllocationBase is refused");
+    CHECK(wadopt(at, 4 * PAGE), "adopt: a committed private region is accepted");
+    CHECK(acount() == a0 + 1, "adopt: the count moves by exactly one");
+    CHECK(wof(at, &w) && w.Base == at && w.Size == 4 * PAGE, "adopt: window_of resolves the adopted region base and size");
+    CHECK(wadopt(at, 4 * PAGE), "adopt: adopting the same base again reports success");
+    CHECK(acount() == a0 + 1, "adopt: the repeat adopt takes no second slot");
+    CHECK(!wadopt(at, 64 * PAGE), "adopt: a size beyond the region at the AllocationBase is refused");
+    CHECK(!wadopt((UINT64)(ULONG_PTR)held, 4 * PAGE), "adopt: a reserved-only region is refused");
+    CHECK(acount() == a0 + 1, "adopt: refused calls leave the count unchanged");
+    VirtualFree(held, 0, MEM_RELEASE);
+    VirtualFree(piece, 0, MEM_RELEASE);
+  }
+  {
+    UINT32 a0 = acount(), live = 0, regs = 0, wins = 0, rel = 0;
+    UINT64 at;
+    PVOID piece = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(piece != NULL, "release: a committed private region exists");
+    at = (UINT64)(ULONG_PTR)piece;
+    g_watch_base = 0; g_watch_size = 0; g_watch_calls = 0;
+    CHECK(wwatch(watch_released), "release: a window release watcher registers");
+    CHECK(wadopt(at, 4 * PAGE) && acount() == a0 + 1, "release: the region is adopted");
+    CHECK(VirtualFree(piece, 0, MEM_RELEASE), "release: the game frees the region with VirtualFree");
+    CHECK(acount() == a0, "release: VirtualFree removes the adopted slot");
+    CHECK(!wof(at, &w), "release: window_of no longer resolves the freed base");
+    CHECK(g_watch_calls == 1 && g_watch_base == at && g_watch_size == 4 * PAGE, "release: the watcher is told the freed window base and size");
+    piece = VirtualAlloc((PVOID)(ULONG_PTR)at, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(piece && (UINT64)(ULONG_PTR)piece == at, "release: the same base is allocated again");
+    CHECK(wadopt(at, 4 * PAGE) && acount() == a0 + 1, "release: the same base is adopted again after release");
+    CHECK(wof(at, &w) && w.Base == at && w.Size == 4 * PAGE, "release: window_of resolves the re-adopted base");
+    g_watch_calls = 0;
+    CHECK(wrelease(at, 0) && acount() == a0, "release: the explicit release export frees the slot");
+    CHECK(g_watch_calls == 1 && g_watch_base == at, "release: the explicit release notifies the watcher");
+    CHECK(VirtualFree(piece, 0, MEM_RELEASE), "release: the memory is freed after the explicit release");
+    CHECK(astats(&live, &regs, &wins, &rel) && regs >= 1 && wins >= 1 && rel >= 2, "release: stats count regions, windows and releases");
+  }
+  {
+    PVOID one, two;
+    UINT32 a0 = acount();
+    SetEnvironmentVariableA("XMEM_KIT_ADOPT_CAP", "1");
+    one = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    two = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(one && two && acount() == a0, "cap: two committed private regions and an empty table");
+    CHECK(wadopt((UINT64)(ULONG_PTR)one, 4 * PAGE), "cap: one adopt fits a one-slot table");
+    CHECK(!wadopt((UINT64)(ULONG_PTR)two, 4 * PAGE), "cap: without a release the next adopt is refused (table full)");
+    CHECK(acount() == a0 + 1, "cap: the refusal leaves the live slot in place");
+    CHECK(VirtualFree(one, 0, MEM_RELEASE) && acount() == a0, "cap: the release frees the only slot");
+    CHECK(wadopt((UINT64)(ULONG_PTR)two, 4 * PAGE), "cap: the freed slot is reused by the next adopt");
+    CHECK(VirtualFree(two, 0, MEM_RELEASE) && acount() == a0, "cap: the second free releases its slot");
+    SetEnvironmentVariableA("XMEM_KIT_ADOPT_CAP", NULL);
+  }
+  {
+    PVOID regions[10];
+    UINT32 i, a0 = acount(), live = 0, regs = 0, wins = 0, rel = 0;
+    int all = 1;
+    for (i = 0; i < 10; i++) regions[i] = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    for (i = 0; i < 10 && all; i++) all = wadopt((UINT64)(ULONG_PTR)regions[i], 4 * PAGE) != 0;
+    CHECK(all, "growth: ten live regions are adopted beyond the initial eight slots");
+    CHECK(acount() == a0 + 10, "growth: all ten windows are in the table");
+    CHECK(astats(&live, &regs, &wins, &rel) && live == a0 + 10 && wins >= 10, "growth: stats report the live windows");
+    for (i = 0; i < 10; i++) VirtualFree(regions[i], 0, MEM_RELEASE);
+    CHECK(acount() == a0, "growth: every free removes its slot");
   }
   rc = 0;
 fail:
