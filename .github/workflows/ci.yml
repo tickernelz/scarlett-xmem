@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No personal paths or secrets in the tree
+        run: |
+          ! git grep -n -I -E '/home/[a-z]+|/mnt/[c-e]/|ghp_[A-Za-z0-9]{20,}|github_pat_|-----BEGIN [A-Z ]*PRIVATE KEY' -- . ':!.github/workflows/ci.yml'
+      - name: No comments in added source lines
+        if: github.event_name == 'pull_request'
+        run: |
+          base="origin/${{ github.base_ref }}"
+          git fetch --quiet origin "${{ github.base_ref }}"
+          added=$(git diff "$base"...HEAD -- '*.c' '*.cpp' '*.h' '*.py' '*.sh' '*.yml' \
+            | grep -E '^\+[[:space:]]*(//|#|/\*|\*([[:space:]]|/|$))' \
+            | grep -v -E '^\+[[:space:]]*#!' \
+            | grep -v -E '^\+[[:space:]]*#[[:space:]]*(include|if|ifdef|ifndef|else|elif|endif|define|undef|pragma|error|line)([^A-Za-z0-9_]|$)' || true)
+          [ -z "$added" ] || { echo "$added"; exit 1; }
+      - name: Install mingw-w64 and wine
+        run: |
+          timeout 600 sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update
+          timeout 600 sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 file bc wine wine64
+          x86_64-w64-mingw32-gcc --version | head -1
+          wine --version
+      - name: Build twice, same sha256
+        run: |
+          bash build.sh > "$RUNNER_TEMP/build1.txt"
+          bash build.sh > "$RUNNER_TEMP/build2.txt"
+          cat "$RUNNER_TEMP/build1.txt"
+          test "$(wc -l < "$RUNNER_TEMP/build1.txt")" -eq 2
+          diff "$RUNNER_TEMP/build1.txt" "$RUNNER_TEMP/build2.txt"
+          test -f test/xmem_kit_test.exe
+      - name: Export names in byte order
+        run: |
+          awk '/\[Ordinal\/Name Pointer\] Table/{f=1;next} f && /\+base\[/{print $NF}' exports.txt > "$RUNNER_TEMP/names"
+          test -s "$RUNNER_TEMP/names"
+          echo "exported names: $(wc -l < "$RUNNER_TEMP/names")"
+          LC_ALL=C sort -c "$RUNNER_TEMP/names"
+          sed -n 's/^[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$/\1/p' xmem_kit.def > "$RUNNER_TEMP/declared"
+          echo "declared names: $(wc -l < "$RUNNER_TEMP/declared")"
+          LC_ALL=C sort -c "$RUNNER_TEMP/declared"
+          diff "$RUNNER_TEMP/declared" "$RUNNER_TEMP/names"
+      - name: Wine host test
+        run: |
+          mkdir -p "$RUNNER_TEMP/xmem"
+          WINEPREFIX="$RUNNER_TEMP/xmem/wine" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" timeout 300 wineboot -i
+          XMEM_TEST_PREFIX="$RUNNER_TEMP/xmem" bash test.sh | tee "$RUNNER_TEMP/test.log"
+          grep -q '^RESULT: ALL PASSED' "$RUNNER_TEMP/test.log"
