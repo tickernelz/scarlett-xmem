@@ -3,6 +3,7 @@
 #include <psapi.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define KIT_PAGE                        0x10000ULL
 #define KIT_PAGE_SHIFT                  16
@@ -88,6 +89,12 @@ typedef struct _KIT_SPAN_INFO {
   BOOL InArena;
   BOOL Placeholder;
 } KIT_SPAN_INFO;
+typedef struct _KIT_ALIAS_WINDOW {
+  UCHAR Mode;
+  UINT32 Armed;
+  UINT32 Filled;
+  UINT32 EagerRetired;
+} KIT_ALIAS_WINDOW;
 
 typedef struct _KIT_ROOT {
   PUCHAR Base;
@@ -102,7 +109,9 @@ typedef struct _KIT_ROOT {
   PUCHAR SlotState;
   PUCHAR SlotUsed;
   PUCHAR SlotAlias;
+  PUCHAR SlotLazy;
   PUCHAR WindowActive;
+  KIT_ALIAS_WINDOW *AliasWindow;
   PUCHAR *Store;
   ULONG_PTR *Home;
   ULONG_PTR *SlotPfn;
@@ -122,6 +131,17 @@ typedef struct _KIT_WINDOW {
 #define KIT_SLOT_FREE                   0
 #define KIT_SLOT_RESERVED               1
 #define KIT_SLOT_MAPPED                 2
+#define KIT_SLOT_EAGER                  0
+#define KIT_SLOT_LAZY_ARMED             1
+#define KIT_SLOT_LAZY_FILLED            2
+#define KIT_ALIAS_MODE_LAZY             0
+#define KIT_ALIAS_MODE_EAGER            1
+#define KIT_ADAPT_EAGER_PERMILLE        800
+#define KIT_ADAPT_MIN_PAGES             1024
+#define KIT_ADAPT_REPROBE_PAGES         65536
+#define KIT_BUDGET_EXIT_CODE            77
+#define KIT_BUDGET_DEFAULT_INTERVALS    3
+#define KIT_BUDGET_MAX_MB               65536
 
 typedef struct _KIT_STATS {
   ULONG_PTR Maps;
@@ -135,6 +155,8 @@ typedef struct _KIT_STATS {
   ULONG_PTR IdentityMaps;
   ULONG_PTR AliasMirrors;
   ULONG_PTR AliasSyncs;
+  ULONG_PTR AliasLazyArms;
+  ULONG_PTR AliasLazyFaults;
 } KIT_STATS;
 
 static HANDLE g_process;
@@ -151,13 +173,39 @@ static ULONG g_span_count;
 static SIZE_T g_game_used_peak;
 static LONG g_state;
 static int g_alias_mirror;
+static int g_alias_lazy;
+static int g_alias_adaptive;
 static KIT_STATS g_stats;
 
 static volatile LONG64 g_copy_bytes;
+static LONG g_budget_state = -1;
+static LONG g_budget_tripped;
+static LONG g_budget_streak;
+static UINT64 g_budget_limit;
+static int g_budget_intervals = KIT_BUDGET_DEFAULT_INTERVALS;
 
 static VOID kit_count_copy(VOID)
 {
   InterlockedExchangeAdd64(&g_copy_bytes, (LONG64)KIT_PAGE);
+}
+
+static VOID kit_note_alias_summary(const char *tag)
+{
+  char line[256];
+  DWORD saved = GetLastError();
+  _snprintf(line, sizeof line - 1,
+    "[xmem_kit] alias stats %s maps=%llu mirrors=%llu lazy_arms=%llu lazy_faults=%llu copy_bytes=%llu syncs=%llu unmaps=%llu",
+    tag,
+    (unsigned long long)g_stats.Maps,
+    (unsigned long long)g_stats.AliasMirrors,
+    (unsigned long long)g_stats.AliasLazyArms,
+    (unsigned long long)g_stats.AliasLazyFaults,
+    (unsigned long long)InterlockedCompareExchange64(&g_copy_bytes, 0, 0),
+    (unsigned long long)g_stats.AliasSyncs,
+    (unsigned long long)g_stats.Unmaps);
+  line[sizeof line - 1] = 0;
+  OutputDebugStringA(line);
+  SetLastError(saved);
 }
 static BOOL kit_ready(void);
 static PVOID kit_virtual_alloc2(PVOID base, SIZE_T size, DWORD allocation_type, DWORD protection, const MEM_ADDRESS_REQUIREMENTS *req);
@@ -169,6 +217,7 @@ static PVOID kit_virtual_alloc2(PVOID base, SIZE_T size, DWORD allocation_type, 
 static PVOID kit_replace_placeholder_piece(PUCHAR at, SIZE_T size, BOOL commit, ULONG protection);
 static BOOL kit_unmap_slot(KIT_ROOT *r, ULONG_PTR slot);
 __declspec(dllexport) BOOL WINAPI xmem_kit_window_at(UINT32 index, KIT_WINDOW *out);
+__declspec(dllexport) UINT32 WINAPI xmem_kit_window_adopted_count(VOID);
 __declspec(dllexport) ULONG_PTR WINAPI xmem_kit_page_of_address(PVOID address);
 
 #define KIT_STATE_UNINITIALIZED    0
@@ -211,6 +260,38 @@ static VOID kit_note(const char *what, ULONGLONG a, ULONGLONG b) {
   line[sizeof line - 1] = 0;
   OutputDebugStringA(line);
   SetLastError(saved);
+}
+
+static VOID kit_budget_configure(VOID) {
+  char buf[32];
+  DWORD n = GetEnvironmentVariableA("XMEM_KIT_BUDGET_MB", buf, sizeof buf);
+  UINT64 mb = 0;
+  DWORD k = 0;
+  g_budget_limit = 0;
+  if (n > 0 && n < sizeof buf) {
+    for (; k < n && buf[k] >= '0' && buf[k] <= '9'; ++k) mb = mb * 10 + (UINT64)(buf[k] - '0');
+    if (k == n && mb > 0 && mb <= KIT_BUDGET_MAX_MB) g_budget_limit = mb << 20;
+  }
+  n = GetEnvironmentVariableA("XMEM_KIT_BUDGET_INTERVALS", buf, sizeof buf);
+  if (n > 0 && n < sizeof buf) {
+    UINT64 v = 0;
+    for (k = 0; k < n && buf[k] >= '0' && buf[k] <= '9'; ++k) v = v * 10 + (UINT64)(buf[k] - '0');
+    if (k == n && v >= 1 && v <= 1000) g_budget_intervals = (int)v;
+  }
+}
+
+static VOID kit_budget_emit(const char *text) {
+  char wrapped[320];
+  DWORD written = 0;
+  HANDLE err;
+  const int n = _snprintf(wrapped, sizeof wrapped - 1, "%s\n", text);
+  wrapped[sizeof wrapped - 1] = 0;
+  err = GetStdHandle(STD_ERROR_HANDLE);
+  if (n > 0 && err && err != INVALID_HANDLE_VALUE) {
+    const DWORD len = (DWORD)lstrlenA(wrapped);
+    if (WriteFile(err, wrapped, len, &written, NULL) && written == len) return;
+  }
+  OutputDebugStringA(text);
 }
 
 static SIZE_T kit_align_up(SIZE_T v, SIZE_T a) {
@@ -301,7 +382,7 @@ static BOOL kit_reserve_root(ULONG root, SIZE_T bytes, PVOID highest) {
     VirtualFree(base, 0, XMEM_MEM_RELEASE);
     return FALSE;
   }
-  maps = (PUCHAR)HeapAlloc(g_heap, HEAP_ZERO_MEMORY, (SIZE_T)(bytes >> KIT_PAGE_SHIFT) * (6 + sizeof(void *) + 2 * sizeof(ULONG_PTR)) + (SIZE_T)(((bytes + window - 1) / window + 7) & ~(ULONG_PTR)7));
+  maps = (PUCHAR)HeapAlloc(g_heap, HEAP_ZERO_MEMORY, (SIZE_T)(bytes >> KIT_PAGE_SHIFT) * (7 + sizeof(void *) + 2 * sizeof(ULONG_PTR)) + (SIZE_T)(((bytes + window - 1) / window + 7) & ~(ULONG_PTR)7));
   if (!maps) {
     kit_report_failure("reserve maps", ERROR_NOT_ENOUGH_MEMORY);
     VirtualFree(base, 0, XMEM_MEM_RELEASE);
@@ -319,10 +400,19 @@ static BOOL kit_reserve_root(ULONG root, SIZE_T bytes, PVOID highest) {
   r->SlotState = maps + r->Pages * 3;
   r->SlotUsed = maps + r->Pages * 4;
   r->SlotAlias = maps + r->Pages * 5;
-  r->WindowActive = maps + r->Pages * 6;
+  r->SlotLazy = maps + r->Pages * 6;
+  r->WindowActive = maps + r->Pages * 7;
   r->Store = (PUCHAR *)(r->WindowActive + ((r->WindowCount + 7) & ~(ULONG_PTR)7));
   r->Home = (ULONG_PTR *)(r->Store + r->Pages);
   r->SlotPfn = r->Home + r->Pages;
+  r->AliasWindow = (KIT_ALIAS_WINDOW *)HeapAlloc(g_heap, HEAP_ZERO_MEMORY, r->WindowCount * sizeof(KIT_ALIAS_WINDOW));
+  if (!r->AliasWindow) {
+    kit_report_failure("reserve alias windows", ERROR_NOT_ENOUGH_MEMORY);
+    HeapFree(g_heap, 0, maps);
+    RtlZeroMemory(r, sizeof *r);
+    VirtualFree(base, 0, XMEM_MEM_RELEASE);
+    return FALSE;
+  }
   r->Low4G = root == KIT_ROOT_LOW;
   g_total_pages += r->Pages;
   kit_note(r->Low4G ? "reserve low" : "reserve big", (ULONGLONG)(ULONG_PTR)base, (ULONGLONG)bytes);
@@ -868,6 +958,50 @@ __declspec(dllexport) BOOL WINAPI XMemAllocatePhysicalPages(ULONGLONG xmem_flags
   return TRUE;
 }
 
+static KIT_ALIAS_WINDOW *kit_alias_window(KIT_ROOT *r, ULONG_PTR window) {
+  if (!r->AliasWindow || window >= r->WindowCount) return NULL;
+  return &r->AliasWindow[window];
+}
+
+static BOOL kit_alias_slot_lazy(KIT_ROOT *r, ULONG_PTR window) {
+  KIT_ALIAS_WINDOW *aw;
+  if (!g_alias_lazy) return FALSE;
+  if (!g_alias_adaptive) return TRUE;
+  aw = kit_alias_window(r, window);
+  return !aw || aw->Mode == KIT_ALIAS_MODE_LAZY;
+}
+
+static VOID kit_alias_evaluate_window(KIT_ROOT *r, ULONG_PTR window) {
+  KIT_ALIAS_WINDOW *aw = kit_alias_window(r, window);
+  UINT32 permille;
+  if (!aw) return;
+  if (aw->Mode == KIT_ALIAS_MODE_EAGER) {
+    if (aw->EagerRetired < KIT_ADAPT_REPROBE_PAGES) return;
+    aw->Mode = KIT_ALIAS_MODE_LAZY;
+    kit_note("alias window lazy, reprobe after pages", (ULONGLONG)window, (ULONGLONG)aw->EagerRetired);
+    aw->Armed = 0;
+    aw->Filled = 0;
+    aw->EagerRetired = 0;
+    return;
+  }
+  if (aw->Armed < KIT_ADAPT_MIN_PAGES) return;
+  permille = (UINT32)(((UINT64)aw->Filled * 1000) / aw->Armed);
+  if (permille >= KIT_ADAPT_EAGER_PERMILLE) {
+    aw->Mode = KIT_ALIAS_MODE_EAGER;
+    kit_note("alias window eager, filled permille", (ULONGLONG)window, (ULONGLONG)permille);
+  }
+  aw->Armed = 0;
+  aw->Filled = 0;
+}
+
+static VOID kit_alias_evaluate(VOID) {
+  ULONG i;
+  ULONG_PTR w;
+  if (!g_alias_adaptive) return;
+  for (i = 0; i < g_root_count; i++)
+    for (w = 0; w < g_root[i].WindowCount; w++) kit_alias_evaluate_window(&g_root[i], w);
+}
+
 static BOOL kit_alias_write_back(KIT_ROOT *r, ULONG_PTR slot) {
   PUCHAR va = r->Base + (slot << KIT_PAGE_SHIFT);
   ULONG_PTR pfn = r->SlotPfn[slot];
@@ -875,6 +1009,7 @@ static BOOL kit_alias_write_back(KIT_ROOT *r, ULONG_PTR slot) {
   ULONG_PTR i = kit_pfn_index(pfn);
   MEMORY_BASIC_INFORMATION mbi;
   DWORD old = 0;
+  if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) return TRUE;
   if (!VirtualQuery(va, &mbi, sizeof mbi)) {
     kit_report_failure("alias write back: query", GetLastError());
     return FALSE;
@@ -901,9 +1036,23 @@ static BOOL kit_alias_write_back(KIT_ROOT *r, ULONG_PTR slot) {
   return TRUE;
 }
 
+static BOOL kit_alias_guard(PUCHAR page) {
+  DWORD old = 0;
+  if (!VirtualProtect(page, (SIZE_T)KIT_PAGE, PAGE_NOACCESS, &old)) {
+    kit_report_failure("alias: guard", GetLastError());
+    return FALSE;
+  }
+  g_stats.AliasLazyArms++;
+  return TRUE;
+}
+
 static BOOL kit_alias_fill(PUCHAR page, KIT_ROOT *owner, ULONG_PTR i) {
   PUCHAR src = owner->Home[i] ? (PUCHAR)owner->Home[i] : owner->Store[i];
   DWORD old = 0;
+  if (!VirtualProtect(page, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) {
+    kit_report_failure("alias: fill access", GetLastError());
+    return FALSE;
+  }
   if (src && src != page) { memcpy(page, src, (SIZE_T)KIT_PAGE); kit_count_copy(); }
   else if (!src) RtlZeroMemory(page, (SIZE_T)KIT_PAGE);
   g_stats.Fills++;
@@ -914,6 +1063,20 @@ static BOOL kit_alias_fill(PUCHAR page, KIT_ROOT *owner, ULONG_PTR i) {
   return TRUE;
 }
 
+static BOOL kit_alias_lazy_fill(KIT_ROOT *r, ULONG_PTR slot) {
+  PUCHAR va = r->Base + (slot << KIT_PAGE_SHIFT);
+  KIT_ROOT *owner = kit_root_of_pfn(r->SlotPfn[slot]);
+  ULONG_PTR i = kit_pfn_index(r->SlotPfn[slot]);
+  DWORD old = 0;
+  if (!VirtualProtect(va, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return FALSE;
+  if (!kit_alias_fill(va, owner, i)) return FALSE;
+  r->SlotLazy[slot] = KIT_SLOT_LAZY_FILLED;
+  g_stats.AliasLazyFaults++;
+  kit_note_alias_summary("lazy fault");
+  return TRUE;
+}
+
+
 static LONG CALLBACK kit_alias_veh(EXCEPTION_POINTERS *info) {
   EXCEPTION_RECORD *rec;
   ULONG_PTR at, page_at;
@@ -922,13 +1085,20 @@ static LONG CALLBACK kit_alias_veh(EXCEPTION_POINTERS *info) {
   if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
   rec = info->ExceptionRecord;
   if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-  if (rec->ExceptionInformation[0] == 0) return EXCEPTION_CONTINUE_SEARCH;
+  if (rec->ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;
   at = rec->ExceptionInformation[1];
   page_at = at & ~(ULONG_PTR)(KIT_PAGE - 1);
   for (i = 0; i < g_root_count; i++) {
     KIT_ROOT *r = &g_root[i];
+    ULONG_PTR slot;
     if (page_at < (ULONG_PTR)r->Base || page_at >= (ULONG_PTR)r->Base + r->Size) continue;
-    if (!r->SlotAlias || !r->SlotAlias[kit_slot_of(r, (PUCHAR)page_at)]) return EXCEPTION_CONTINUE_SEARCH;
+    slot = kit_slot_of(r, (PUCHAR)page_at);
+    if (!r->SlotAlias || !r->SlotAlias[slot]) return EXCEPTION_CONTINUE_SEARCH;
+    if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
+      if (!kit_alias_lazy_fill(r, slot)) return EXCEPTION_CONTINUE_SEARCH;
+      if (rec->ExceptionInformation[0] != 0 && !VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (!VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
     return EXCEPTION_CONTINUE_EXECUTION;
   }
@@ -943,8 +1113,21 @@ static BOOL kit_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {
   if (r->SlotState[slot] != KIT_SLOT_MAPPED) return TRUE;
   i = kit_pfn_index(pfn);
   if (r->SlotAlias[slot]) {
+    ULONG_PTR window = kit_window_of_slot(r, slot);
+    UCHAR lazy = r->SlotLazy[slot];
+    KIT_ALIAS_WINDOW *aw;
     if (!kit_alias_write_back(r, slot)) return FALSE;
+    aw = kit_alias_window(r, window);
+    if (aw) {
+      if (lazy) {
+        aw->Armed++;
+        if (lazy == KIT_SLOT_LAZY_FILLED) aw->Filled++;
+      } else {
+        aw->EagerRetired++;
+      }
+    }
     r->SlotAlias[slot] = 0;
+    r->SlotLazy[slot] = 0;
     if (owner->MapCount[i]) owner->MapCount[i]--;
     if (!owner->MapCount[i]) owner->Home[i] = 0;
     r->SlotPfn[slot] = 0;
@@ -997,13 +1180,15 @@ static BOOL kit_map_one(PUCHAR page, ULONG_PTR pfn) {
     return FALSE;
   }
   if (owner->MapCount[i]) {
-    if (!kit_alias_fill(page, owner, i)) {
+    BOOL lazy = kit_alias_slot_lazy(r, kit_window_of_slot(r, slot));
+    if (!(lazy ? kit_alias_guard(page) : kit_alias_fill(page, owner, i))) {
       SetLastError(ERROR_NOT_SUPPORTED);
       return FALSE;
     }
     r->SlotState[slot] = KIT_SLOT_MAPPED;
     r->SlotUsed[slot] = 1;
     r->SlotAlias[slot] = 1;
+    r->SlotLazy[slot] = (UCHAR)(lazy ? KIT_SLOT_LAZY_ARMED : KIT_SLOT_EAGER);
     r->SlotPfn[slot] = pfn;
     owner->MapCount[i]++;
     g_stats.AliasMirrors++;
@@ -1018,6 +1203,7 @@ static BOOL kit_map_one(PUCHAR page, ULONG_PTR pfn) {
   }
   r->SlotState[slot] = KIT_SLOT_MAPPED;
   r->SlotUsed[slot] = 1;
+  r->SlotLazy[slot] = 0;
   owner->Home[i] = (ULONG_PTR)page;
   owner->MapCount[i] = 1;
   r->SlotPfn[slot] = pfn;
@@ -1284,6 +1470,8 @@ __declspec(dllexport) PVOID WINAPI XMemMapPhysicalPages(PVOID virtual_address, U
   }
   if (ok) kit_note("virtual map", (ULONGLONG)(ULONG_PTR)page, (ULONGLONG)number_of_pages);
   else kit_note("virtual map failed at page", (ULONGLONG)i, (ULONGLONG)(ULONG_PTR)page);
+  if (ok) kit_note_alias_summary("map");
+  kit_alias_evaluate();
   LeaveCriticalSection(&g_lock);
   kit_trace_map(0, virtual_address, number_of_pages, ok ? virtual_address : NULL);
   if (!ok) return NULL;
@@ -1319,6 +1507,8 @@ __declspec(dllexport) BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID *virtual_add
     if (!span->InArena) ok = pfn ? kit_map_one_outside(span, page, pfn) : kit_unmap_page_outside(page);
     else ok = pfn ? kit_map_one(page, pfn) : kit_unmap_page(page);
   }
+  if (ok) kit_note_alias_summary("scatter");
+  kit_alias_evaluate();
   LeaveCriticalSection(&g_lock);
   kit_trace_map(1, number_of_pages ? virtual_address_array[0] : NULL, number_of_pages, ok ? (PVOID)1 : NULL);
   if (!ok) return FALSE;
@@ -1336,15 +1526,47 @@ static VOID kit_fill_window(KIT_ROOT *r, ULONG_PTR window, KIT_WINDOW *out) {
   out->Reserved = 0;
 }
 
-#define KIT_ADOPTED_MAX                   16
+#define KIT_ADOPTED_INITIAL               8
+#define KIT_ADOPTED_LIMIT                 64
+#define KIT_ADOPTED_ENV                   "XMEM_KIT_ADOPT_CAP"
+
+typedef BOOL (WINAPI *KIT_VIRTUAL_FREE)(PVOID, SIZE_T, DWORD);
 
 typedef struct _KIT_ADOPTED {
   UINT64 Base;
   UINT64 Size;
+  UINT64 Region;
   BOOL Active;
 } KIT_ADOPTED;
 
-static KIT_ADOPTED g_adopted[KIT_ADOPTED_MAX];
+typedef VOID (WINAPI *KIT_WINDOW_RELEASED)(UINT64 Base, UINT64 Size);
+
+typedef struct _KIT_ADOPT_FREED {
+  UINT64 Base;
+  UINT64 Size;
+} KIT_ADOPT_FREED;
+
+static KIT_ADOPTED *g_adopted;
+static ULONG g_adopted_cap;
+static ULONG g_adopted_live;
+static UINT32 g_adopted_regions;
+static UINT32 g_adopted_windows;
+static UINT32 g_adopted_released;
+static UINT32 g_adopted_peak;
+static KIT_WINDOW_RELEASED g_adopted_watch;
+static KIT_VIRTUAL_FREE g_virtual_free;
+static volatile LONG g_virtual_free_state;
+
+static ULONG kit_adopted_limit(VOID) {
+  char text[16];
+  DWORD n = GetEnvironmentVariableA(KIT_ADOPTED_ENV, text, sizeof text);
+  if (n > 0 && n < sizeof text) {
+    char *end = NULL;
+    unsigned long v = strtoul(text, &end, 10);
+    if (end && *end == 0 && v >= 1 && v <= 4096) return (ULONG)v;
+  }
+  return KIT_ADOPTED_LIMIT;
+}
 
 static VOID kit_note_adopted(const char *tag, UINT64 base, UINT64 size, UINT32 index) {
   char line[160];
@@ -1352,14 +1574,106 @@ static VOID kit_note_adopted(const char *tag, UINT64 base, UINT64 size, UINT32 i
   if (n > 0) OutputDebugStringA(line);
 }
 
-__declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, UINT64 region_size) {
+static VOID kit_note_adopt_slots(const char *tag, UINT64 slots, UINT64 live) {
+  char line[160];
+  int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] window %s slots=%llu live=%llu", tag, (unsigned long long)slots, (unsigned long long)live);
+  if (n > 0) OutputDebugStringA(line);
+}
+
+static VOID kit_note_adopt_stats(const char *tag) {
+  char line[224];
+  int n = _snprintf_s(line, sizeof(line), _TRUNCATE,
+    "[xmem_kit] adopt stats %s live=%u regions=%u windows=%u released=%u peak=%u cap=%u limit=%u",
+    tag, (unsigned)g_adopted_live, (unsigned)g_adopted_regions, (unsigned)g_adopted_windows,
+    (unsigned)g_adopted_released, (unsigned)g_adopted_peak, (unsigned)g_adopted_cap, (unsigned)kit_adopted_limit());
+  if (n > 0) OutputDebugStringA(line);
+}
+
+static ULONG kit_adopted_reap_locked(KIT_ADOPT_FREED *out, ULONG max) {
+  ULONG i, n = 0;
+  for (i = 0; i < g_adopted_cap; i++) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!g_adopted[i].Active) continue;
+    memset(&mbi, 0, sizeof mbi);
+    if (VirtualQuery((LPCVOID)(ULONG_PTR)g_adopted[i].Region, &mbi, sizeof mbi) &&
+        (ULONG_PTR)mbi.AllocationBase == (ULONG_PTR)g_adopted[i].Region &&
+        mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE) continue;
+    if (n < max) {
+      out[n].Base = g_adopted[i].Base;
+      out[n].Size = g_adopted[i].Size;
+    }
+    n++;
+    g_adopted[i].Active = FALSE;
+    if (g_adopted_live) g_adopted_live--;
+    g_adopted_released++;
+    kit_note_adopted("released stale", g_adopted[i].Base, g_adopted[i].Size, KIT_ROOTS + (UINT32)i);
+  }
+  if (n) kit_note_adopt_stats("after reap");
+  return n;
+}
+
+static ULONG kit_adopted_release_locked(UINT64 base, UINT64 size, KIT_ADOPT_FREED *out, ULONG max) {
+  ULONG i, n = 0;
+  for (i = 0; i < g_adopted_cap; i++) {
+    KIT_ADOPTED *a = &g_adopted[i];
+    UINT64 end, want;
+    if (!a->Active) continue;
+    end = a->Base + a->Size;
+    want = size ? base + size : base + 1;
+    if (a->Region != base && !(a->Base < want && end > base)) continue;
+    if (n < max) {
+      out[n].Base = a->Base;
+      out[n].Size = a->Size;
+    }
+    n++;
+    a->Active = FALSE;
+    if (g_adopted_live) g_adopted_live--;
+    g_adopted_released++;
+    kit_note_adopted("released", a->Base, a->Size, KIT_ROOTS + (UINT32)i);
+  }
+  if (n) kit_note_adopt_stats("after release");
+  return n;
+}
+
+static VOID kit_adopted_notify(const KIT_ADOPT_FREED *freed, ULONG n) {
+  KIT_WINDOW_RELEASED cb = g_adopted_watch;
   ULONG i;
+  if (!cb) return;
+  for (i = 0; i < n; i++) cb(freed[i].Base, freed[i].Size);
+}
+
+static BOOL kit_adopted_reserve_locked(ULONG need) {
+  ULONG limit = kit_adopted_limit();
+  ULONG next;
+  KIT_ADOPTED *fresh;
+  if (g_adopted_cap >= need) return TRUE;
+  next = g_adopted_cap ? g_adopted_cap : KIT_ADOPTED_INITIAL;
+  while (next < need && next < limit) next *= 2;
+  if (next > limit) next = limit;
+  if (next < need) return FALSE;
+  fresh = (KIT_ADOPTED *)HeapAlloc(g_heap, HEAP_ZERO_MEMORY, (SIZE_T)next * sizeof(KIT_ADOPTED));
+  if (!fresh) return FALSE;
+  if (g_adopted) memcpy(fresh, g_adopted, (SIZE_T)g_adopted_cap * sizeof(KIT_ADOPTED));
+  if (g_adopted) HeapFree(g_heap, 0, g_adopted);
+  g_adopted = fresh;
+  g_adopted_cap = next;
+  kit_note_adopt_slots("adopt table grew", next, g_adopted_live);
+  return TRUE;
+}
+
+__declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, UINT64 region_size) {
+  ULONG i, parts;
+  UINT64 step;
   MEMORY_BASIC_INFORMATION mbi;
   UINT64 at, bytes, left;
+  KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
+  ULONG freed_n = 0;
+  BOOL ok = FALSE;
   if (!allocation_base || !region_size) {
     kit_note_adopted("adopt refused: null base or size", allocation_base, region_size, 0);
     return FALSE;
   }
+  if (!kit_ready()) return FALSE;
   memset(&mbi, 0, sizeof(mbi));
   if (!VirtualQuery((LPCVOID)(ULONG_PTR)allocation_base, &mbi, sizeof(mbi))) {
     kit_note_adopted("adopt refused: VirtualQuery failed", allocation_base, (ULONGLONG)GetLastError(), 0);
@@ -1378,27 +1692,77 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
     kit_note_adopted("adopt refused: size beyond region", (ULONGLONG)mbi.RegionSize, region_size, 0);
     return FALSE;
   }
+  step = KIT_WINDOW_LIMIT & ~((UINT64)KIT_PAGE - 1);
+  parts = (ULONG)((region_size + step - 1) / step);
+  if (parts == 0) parts = 1;
   EnterCriticalSection(&g_lock);
-  for (i = 0; i < KIT_ADOPTED_MAX; i++) {
-    if (g_adopted[i].Active && g_adopted[i].Base == allocation_base) {
+  for (i = 0; i < g_adopted_cap; i++) {
+    if (g_adopted[i].Active && g_adopted[i].Region == allocation_base) {
       LeaveCriticalSection(&g_lock);
       kit_note_adopted("adopt: already adopted", allocation_base, region_size, KIT_ROOTS + (UINT32)i);
       return TRUE;
     }
   }
+  if (g_adopted_cap - g_adopted_live < parts || g_adopted_live + parts > kit_adopted_limit())
+    freed_n = kit_adopted_reap_locked(freed, KIT_ADOPTED_LIMIT);
+  if (g_adopted_live + parts > kit_adopted_limit()) {
+    kit_note_adopted("adopt refused (table full)", allocation_base, region_size, 0);
+    kit_note_adopt_stats("table full");
+    goto done;
+  }
+  if (!kit_adopted_reserve_locked(g_adopted_live + parts)) {
+    kit_note_adopted("adopt refused (table alloc)", allocation_base, region_size, 0);
+    goto done;
+  }
   for (at = allocation_base, left = region_size; left > 0; at += bytes, left -= bytes) {
-    bytes = left > KIT_WINDOW_LIMIT ? (KIT_WINDOW_LIMIT & ~((UINT64)KIT_PAGE - 1)) : left;
-    for (i = 0; i < KIT_ADOPTED_MAX && g_adopted[i].Active; i++) {}
-    if (i == KIT_ADOPTED_MAX) {
-      LeaveCriticalSection(&g_lock);
+    bytes = left > step ? step : left;
+    for (i = 0; i < g_adopted_cap && g_adopted[i].Active; i++) {}
+    if (i == g_adopted_cap) {
       kit_note_adopted("adopt refused (table full)", at, left, 0);
-      return FALSE;
+      kit_note_adopt_stats("table full");
+      goto done;
     }
     g_adopted[i].Base = at;
     g_adopted[i].Size = bytes;
+    g_adopted[i].Region = allocation_base;
     g_adopted[i].Active = TRUE;
+    g_adopted_live++;
+    g_adopted_windows++;
+    if (g_adopted_live > g_adopted_peak) g_adopted_peak = g_adopted_live;
     kit_note_adopted(bytes < region_size ? "adopted part" : "adopted", at, bytes, KIT_ROOTS + (UINT32)i);
   }
+  g_adopted_regions++;
+  ok = TRUE;
+done:
+  LeaveCriticalSection(&g_lock);
+  kit_adopted_notify(freed, freed_n);
+  return ok;
+}
+
+__declspec(dllexport) BOOL WINAPI xmem_kit_window_release(UINT64 base, UINT64 size) {
+  KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
+  ULONG n;
+  if (!base) return FALSE;
+  if (!kit_ready()) return FALSE;
+  EnterCriticalSection(&g_lock);
+  n = kit_adopted_release_locked(base, size, freed, KIT_ADOPTED_LIMIT);
+  LeaveCriticalSection(&g_lock);
+  kit_adopted_notify(freed, n);
+  return TRUE;
+}
+
+__declspec(dllexport) BOOL WINAPI xmem_kit_window_release_watch(KIT_WINDOW_RELEASED cb) {
+  g_adopted_watch = cb;
+  return TRUE;
+}
+
+__declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt_stats(UINT32 *live, UINT32 *regions, UINT32 *windows, UINT32 *released) {
+  if (!kit_ready()) return FALSE;
+  EnterCriticalSection(&g_lock);
+  if (live) *live = (UINT32)g_adopted_live;
+  if (regions) *regions = g_adopted_regions;
+  if (windows) *windows = g_adopted_windows;
+  if (released) *released = g_adopted_released;
   LeaveCriticalSection(&g_lock);
   return TRUE;
 }
@@ -1427,14 +1791,17 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_at(UINT32 index, KIT_WINDOW *o
       n++;
     }
   }
-  for (i = 0; i < KIT_ADOPTED_MAX; i++) {
+  EnterCriticalSection(&g_lock);
+  for (i = 0; i < g_adopted_cap; i++) {
     if (!g_adopted[i].Active) continue;
     if (n == index) {
       kit_fill_adopted(i, out);
+      LeaveCriticalSection(&g_lock);
       return TRUE;
     }
     n++;
   }
+  LeaveCriticalSection(&g_lock);
   return FALSE;
 }
 
@@ -1445,7 +1812,18 @@ __declspec(dllexport) UINT32 WINAPI xmem_kit_window_count(VOID) {
   kit_ready();
   for (i = 0; i < g_root_count; i++)
     for (w = 0; w < g_root[i].WindowCount; w++) n += g_root[i].WindowActive[w] != 0;
-  for (i = 0; i < KIT_ADOPTED_MAX; i++) n += g_adopted[i].Active != 0;
+  EnterCriticalSection(&g_lock);
+  for (i = 0; i < g_adopted_cap; i++) n += g_adopted[i].Active != 0;
+  LeaveCriticalSection(&g_lock);
+  return n;
+}
+
+__declspec(dllexport) UINT32 WINAPI xmem_kit_window_adopted_count(VOID) {
+  UINT32 i, n = 0;
+  kit_ready();
+  EnterCriticalSection(&g_lock);
+  for (i = 0; i < g_adopted_cap; i++) n += g_adopted[i].Active != 0;
+  LeaveCriticalSection(&g_lock);
   return n;
 }
 
@@ -1456,15 +1834,26 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW 
   kit_ready();
   r = kit_root_of_addr((const void *)(ULONG_PTR)address);
   if (!r) {
-    for (w = 0; w < KIT_ADOPTED_MAX; w++) {
+    UINT64 base = 0, size = 0;
+    UINT32 index = 0;
+    BOOL found = FALSE;
+    EnterCriticalSection(&g_lock);
+    for (w = 0; w < g_adopted_cap; w++) {
       if (!g_adopted[w].Active) continue;
       if (address < g_adopted[w].Base || address >= g_adopted[w].Base + g_adopted[w].Size) continue;
-      EnterCriticalSection(&g_lock);
-      kit_fill_adopted((ULONG)w, out);
-      LeaveCriticalSection(&g_lock);
-      return TRUE;
+      base = g_adopted[w].Base;
+      size = g_adopted[w].Size;
+      index = KIT_ROOTS + (UINT32)w;
+      found = TRUE;
+      break;
     }
-    return FALSE;
+    LeaveCriticalSection(&g_lock);
+    if (!found) return FALSE;
+    out->Base = base;
+    out->Size = size;
+    out->Index = index;
+    out->Reserved = 0;
+    return TRUE;
   }
   w = kit_window_of_slot(r, kit_slot_of(r, (PUCHAR)(ULONG_PTR)address));
   if (w >= r->WindowCount || !r->WindowActive[w]) return FALSE;
@@ -1472,6 +1861,69 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW 
   kit_fill_window(r, w, out);
   LeaveCriticalSection(&g_lock);
   return TRUE;
+}
+
+static VOID kit_adopted_release_now(UINT64 base, UINT64 size) {
+  KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
+  ULONG n;
+  if (!g_adopted || !g_adopted_cap) return;
+  EnterCriticalSection(&g_lock);
+  n = kit_adopted_release_locked(base, size, freed, KIT_ADOPTED_LIMIT);
+  LeaveCriticalSection(&g_lock);
+  kit_adopted_notify(freed, n);
+}
+
+static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type) {
+  BOOL ok;
+  if (!g_virtual_free) {
+    SetLastError(ERROR_INVALID_FUNCTION);
+    return FALSE;
+  }
+  ok = g_virtual_free(address, size, type);
+  if (ok && address && g_state == KIT_STATE_READY) {
+    if (type & XMEM_MEM_RELEASE) kit_adopted_release_now((UINT64)(ULONG_PTR)address, 0);
+    else if (type & XMEM_MEM_DECOMMIT) kit_adopted_release_now((UINT64)(ULONG_PTR)address, (UINT64)size);
+  }
+  return ok;
+}
+
+static BOOL kit_hook_title_virtual_free(VOID) {
+  HMODULE exe;
+  PIMAGE_DOS_HEADER dos;
+  PIMAGE_NT_HEADERS nt;
+  PIMAGE_IMPORT_DESCRIPTOR desc;
+  BOOL patched = FALSE;
+  char line[96];
+  LONG state = InterlockedCompareExchange(&g_virtual_free_state, 1, 0);
+  if (state != 0) return state == 2;
+  exe = GetModuleHandleA(NULL);
+  if (exe) {
+    dos = (PIMAGE_DOS_HEADER)exe;
+    nt = dos->e_lfanew ? (PIMAGE_NT_HEADERS)((PUCHAR)exe + dos->e_lfanew) : NULL;
+    if (nt && nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress) {
+      desc = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)exe + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+      for (; desc->Name; desc++) {
+        PIMAGE_THUNK_DATA names = (PIMAGE_THUNK_DATA)((PUCHAR)exe + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((PUCHAR)exe + desc->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++) {
+          PIMAGE_IMPORT_BY_NAME entry;
+          DWORD old = 0;
+          if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+          entry = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)exe + names->u1.AddressOfData);
+          if (strcmp((const char *)entry->Name, "VirtualFree") != 0) continue;
+          if (!g_virtual_free) g_virtual_free = (KIT_VIRTUAL_FREE)(void (*)(void))iat->u1.Function;
+          if (!VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old)) continue;
+          iat->u1.Function = (ULONG_PTR)(void (*)(void))kit_virtual_free_hook;
+          VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
+          patched = TRUE;
+        }
+      }
+    }
+  }
+  InterlockedExchange(&g_virtual_free_state, patched ? 2 : 3);
+  _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] virtual free hook patched=%d", patched ? 1 : 0);
+  OutputDebugStringA(line);
+  return patched;
 }
 
 __declspec(dllexport) PVOID WINAPI xmem_kit_arena_base(VOID) {
@@ -1536,6 +1988,35 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_span_of(UINT64 address, KIT_SPAN_INFO
   out->Placeholder = span->Placeholder;
   LeaveCriticalSection(&g_lock);
   return TRUE;
+}
+
+__declspec(dllexport) BOOL WINAPI xmem_kit_budget_interval(UINT64 copied_bytes, UINT64 frames) {
+  UINT64 per_frame;
+  char line[320];
+  if (g_budget_state < 0) {
+    if (InterlockedCompareExchange(&g_budget_state, 2, -1) == -1) {
+      kit_budget_configure();
+      InterlockedExchange(&g_budget_state, g_budget_limit ? 1 : 0);
+    } else {
+      while (g_budget_state == 2) SwitchToThread();
+    }
+  }
+  if (g_budget_state == 0) return FALSE;
+  per_frame = frames ? copied_bytes / frames : copied_bytes;
+  if (per_frame > g_budget_limit) {
+    if (InterlockedIncrement(&g_budget_streak) >= g_budget_intervals && InterlockedCompareExchange(&g_budget_tripped, 1, 0) == 0) {
+      _snprintf(line, sizeof line - 1,
+        "scarlett-kit xmem: budget: EXCEEDED copied_per_frame=%llu limit=%llu intervals=%d",
+        (unsigned long long)per_frame, (unsigned long long)g_budget_limit, g_budget_intervals);
+      line[sizeof line - 1] = 0;
+      kit_budget_emit(line);
+      TerminateProcess(GetCurrentProcess(), KIT_BUDGET_EXIT_CODE);
+      Sleep(1000);
+    }
+    return TRUE;
+  }
+  InterlockedExchange(&g_budget_streak, 0);
+  return FALSE;
 }
 
 __declspec(dllexport) ULONG_PTR WINAPI xmem_kit_alias_flush(VOID) {
@@ -1683,11 +2164,26 @@ static BOOL kit_initialize(void) {
   }
   kit_bind_kernelbase();
   kit_resolve_title_hooks();
+  kit_hook_title_virtual_free();
   {
     char mode[16];
     DWORD n = GetEnvironmentVariableA("XMEM_KIT_ALIAS", mode, sizeof mode);
-    if (n > 0 && n < sizeof mode && lstrcmpiA(mode, "mirror") == 0) g_alias_mirror = 1;
+    if (n > 0 && n < sizeof mode) {
+      if (lstrcmpiA(mode, "mirror") == 0) {
+        g_alias_mirror = 1;
+        g_alias_lazy = 1;
+      } else if (lstrcmpiA(mode, "eager") == 0) {
+        g_alias_mirror = 1;
+        g_alias_lazy = 0;
+      } else if (lstrcmpiA(mode, "adaptive") == 0) {
+        g_alias_mirror = 1;
+        g_alias_lazy = 1;
+        g_alias_adaptive = 1;
+      }
+    }
     kit_note("alias mode, env bytes", (ULONGLONG)g_alias_mirror, (ULONGLONG)n);
+    kit_note("alias lazy, eager bytes", (ULONGLONG)g_alias_lazy, (ULONGLONG)n);
+    if (g_alias_adaptive) kit_note("alias adaptive, eager permille", 1, (ULONGLONG)KIT_ADAPT_EAGER_PERMILLE);
   }
   if (g_alias_mirror) AddVectoredExceptionHandler(1, kit_alias_veh);
   if (!kit_bind_arena()) {
@@ -1710,12 +2206,17 @@ static VOID kit_shutdown(void) {
   for (i = 0; i < g_root_count; i++) {
     r = &g_root[i];
     for (p = 0; p < r->Pages; p++) if (r->Store && r->Store[p]) HeapFree(g_heap, 0, r->Store[p]);
+    if (r->AliasWindow) HeapFree(g_heap, 0, r->AliasWindow);
     if (r->Occupied) HeapFree(g_heap, 0, r->Occupied);
     if (r->Base) VirtualFree(r->Base, 0, XMEM_MEM_RELEASE);
   }
   RtlZeroMemory(g_root, sizeof g_root);
   g_root_count = 0;
   g_total_pages = 0;
+  if (g_adopted) HeapFree(g_heap, 0, g_adopted);
+  g_adopted = NULL;
+  g_adopted_cap = 0;
+  g_adopted_live = 0;
   if (g_heap) {
     HeapDestroy(g_heap);
     g_heap = NULL;

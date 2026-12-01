@@ -2,20 +2,19 @@
 
 For a box whose driver refuses a host-pointer import of MEM_MAPPED
 (RADV 26.2.7 + vkd3d-proton cae8353ed, RX 6800 XT). Design and evidence: DESIGN.md; the raw probe logs are kept with the review record.
-Exports XMem* (12, spelling exactly as in the title's import table). Kit exports: xmem_kit_arena_base, xmem_kit_arena_size,
-xmem_kit_is_physical_address, xmem_kit_page_of_address, xmem_kit_page_size, xmem_kit_resolve, xmem_kit_stats.
+Exports XMem* (12, spelling exactly as in the title's import table). Kit exports: xmem_kit_alias_flush, xmem_kit_arena_base,
+xmem_kit_arena_size, xmem_kit_budget_interval, xmem_kit_is_physical_address, xmem_kit_page_of_address, xmem_kit_page_size,
+xmem_kit_resolve, xmem_kit_span_of, xmem_kit_stats, xmem_kit_window_adopt,
+xmem_kit_window_adopt_stats, xmem_kit_window_adopted_count, xmem_kit_window_release, xmem_kit_window_release_watch.
 
 ## Build and test
 
-    heavy --kind build --label run<N>-xmem-build -- bash build.sh
-    bash test.sh
+    heavy --kind build --label zha<N>-xmem-build -- bash build.sh
+    XMEM_KIT_ARENA_MB=64 WINEPREFIX=<prefix> WINEDEBUG=-all wine test/xmem_kit_test.exe
 
-build.sh writes xmem.dll (the source of record for the launcher's overlay), libxmem_kit.a,
-exports.txt, objdump-p.txt, xmem.text, test/xmem_kit_test.exe, and the sha256 of the dll and the .text section.
-Two builds in a row give the same sha256.
-test.sh boots a wine prefix and runs test/xmem_kit_test.exe; it passes with exit 0 and `RESULT: ALL PASSED`.
+build.sh writes xmem.dll (the source of record for overlay/m0 via launcher/scarlett.sh), libxmem_kit.a,
+exports.txt, objdump-p.txt, xmem.text, and the sha256 of both. Two builds in a row give the same sha256.
 The export name table must be alphabetical (GetProcAddress in Wine does a binary search): declare the kit exports in that order.
-`.github/workflows/ci.yml` runs the two builds, the export order check and the host test on every push to main and every pull request.
 
 ## Arena
 
@@ -27,7 +26,7 @@ Two virtual reservations (PAGE_NOACCESS placeholders, one AllocationBase each), 
 - Big reservation: 24 GiB at a free location (XMEM_KIT_RESERVE_MB), for the game's 24 GiB mappable reservation.
 XMEM_KIT_LOW_MB / XMEM_KIT_RESERVE_MB change the sizes (rounded down to 2 MiB). Measured heap limit 4096 MiB:
 vkd3d-proton rejects "4294967296 exceeds maxMemoryAllocationSize of 4294967292" and then falls back silently
-(the probe log is kept with the review record).
+(evidence/V2-4096-p1.txt).
 
 ## Windows
 
@@ -55,20 +54,31 @@ Conditions the adopt checks: `VirtualQuery(allocation_base).AllocationBase == al
 `region_size <= RegionSize`. Every refusal logs a `[xmem_kit] window adopt refused: <reason>` line with the xmem-side `VirtualQuery` values.
 
 A region larger than `KIT_WINDOW_LIMIT` (4294967292, i.e. one heap) is adopted as several windows of at most that size, each with its
-own index (`KIT_ADOPTED_MAX = 16` entries; the log says `adopted` or `adopted part`). Re-adopting the same `allocation_base`
-returns TRUE (idempotent, logged as `adopt: already adopted`). A full table returns FALSE + `adopt refused (table full)`.
-There is no release path: adopted entries stay active for the life of the process (the current user is the `m9-uma-v2` probe, design
-`AD`, which frees its reservation at the end of every rep and relies on the idempotence when `VirtualAlloc` returns the same address).
+own index (the log says `adopted` or `adopted part`). Re-adopting the same `allocation_base` returns TRUE (idempotent, logged as
+`adopt: already adopted`).
+
+Capacity comes from measured demand, not a guessed constant. The table starts at 8 slots (the widest count of outside-arena regions in
+the M0 run logs is 7), doubles on demand up to `KIT_ADOPTED_LIMIT = 64`, and logs every growth (`window adopt table grew slots=N
+live=M`). `XMEM_KIT_ADOPT_CAP` pins the limit (host tests only). A live table at the limit returns FALSE plus
+`window adopt refused (table full)` and an `adopt stats` line; records whose region was freed behind the kit's back are reaped first
+(`window released stale`).
+
+Release: the kit patches the title exe's import of `VirtualFree` once at init (logged as `virtual free hook patched=1`) and drops the
+adopted slots after a successful free, `MEM_RELEASE` by allocation base and `MEM_DECOMMIT` by range, logging `window released base=
+size=` and `adopt stats after release`. `xmem_kit_window_release(base, size)` does the same on demand (`size == 0` releases every slot
+of that allocation base). `xmem_kit_window_release_watch(cb)` registers one `VOID WINAPI cb(UINT64 base, UINT64 size)` called once per
+released window after the table lock is dropped; `d3d12_xs` uses it to release the heap it opened for that window. The callback must
+not call back into xmem. `xmem_kit_window_adopt_stats(&live, &regions, &windows, &released)` returns the counters.
 
 An adopted `KIT_WINDOW`: `Base == AllocationBase`, `Size == region_size` (or the slice size), `Index == KIT_ROOTS + slot` (one index contract;
 `xmem_kit_window_at` and `xmem_kit_window_of` return the same `Index`, and the log `[xmem_kit] window adopted ... index=` prints it).
 `xmem_kit_window_at/count/of` walk `g_root[]` first, then the adopted table, so existing users keep their behaviour.
 
-Re-measured arena probe for the adopt sha (stage V3, 3 runs x 3 reps; the `hashes-arena-final-162e868f.txt` log is kept with the review record; xmem `162e868f...3d2`): `aliased=3 refused=3 other=0 exit=0` on every run, `match=pre=4 post=4` on 9/9 windows, `control=pass` 9/9, dual-VA `refused` 9/9 - **identical line for line to reference `e31195f0` (`hashes-arena-final.txt`)**. Adopt does not change the arena probe result.
+Re-measured arena probe for the adopt sha (stage V3, 3 runs x 3 reps, `hashes-arena-final-162e868f.txt`, xmem `162e868f...3d2`): `aliased=3 refused=3 other=0 exit=0` on every run, `match=pre=4 post=4` on 9/9 windows, `control=pass` 9/9, dual-VA `refused` 9/9 - **identical line for line to reference `e31195f0` (`hashes-arena-final.txt`)**. Adopt does not change the arena probe result.
 
 Limits that are not xmem's: the `OpenExistingHeapFromAddress` heap in vkd3d-proton for an adopted window has `type=4 (CUSTOM) flags=0xe1`
 = cross-adapter -> the resource must carry `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER`, and **only buffers are accepted** (a 2D texture gets
-`E_INVALIDARG` at every offset/format/layout; measured in the graphics module host-test log kept with the review record). The GPU reading an adopted window is proven
+`E_INVALIDARG` at every offset/format/layout; measured `kit/graphics/build/evidence-m2c/heap-probe-e14s3/`). The GPU reading an adopted window is proven
 (`gpu_alias=1`, M0-UMA passes for window 2) - for buffers.
 
 ## MAPPABLE reservations outside the arena (measured, runs e14s6..e14s8)
@@ -106,10 +116,17 @@ d3d12_xs opened as a heap -> the GPU reads it directly, no flush, no mirror.
 XMemMapPhysicalPages(va, n, NULL) unmaps: the VA contents are saved into the pfn store, the slot returns to RESERVED.
 xmem_kit_resolve(pfn) = Home[pfn] (NULL when not mapped).
 
-Honestly refused (NULL/FALSE + ERROR_NOT_SUPPORTED + counter + one debug line `[xmem_kit] map refused`):
-- AliasRefused: mapping an already-mapped pfn to a second VA. Only possible through a section, which is
-  Substituted on this box (T2/T3). There is no mirror + flush: a flush with no caller = silently stale data. Measured 9/9
-  "refused err 50" in the V2 probe (not skipped).
+Mapping an already-mapped pfn to a second VA (the GDK allows it, xmemmapphysicalpages.md:40) is refused by default
+(NULL/FALSE + ERROR_NOT_SUPPORTED + AliasRefused + `[xmem_kit] map refused`): only a section can alias, and a section is
+Substituted on this box (T2/T3). With XMEM_KIT_ALIAS=mirror the second VA is served as a mirror instead: the page is
+armed PAGE_NOACCESS and copied from the canonical page on the first read or write fault (lazy per-page fill; one
+64 KiB copy per touched page), one write-watch fault per written page after that, a write-back at unmap, and
+xmem_kit_alias_flush() for callers that must publish before a submission. A lazy page is never written back: the
+canonical page is still the source. XMEM_KIT_ALIAS=eager keeps the old whole-copy-at-map behaviour for measurement.
+XMEM_KIT_ALIAS=adaptive starts every window lazy and switches one window to eager for its next maps when at least 80%
+of its retired lazy pages had been filled (samples of 1,024 pages or more), then re-probes after 65,536 eager
+retirements; a switch never touches slots that are already mapped (DESIGN.md section 12).
+A remap of a pfn onto its own VA is free (IdentityMaps).
 - RelabelRefused: mapping a not-yet-mapped pfn to a slot that is not its home. The game computes a resource's GPU address
   from the PFN; moving a pfn's home makes the resource read another page silently.
 
@@ -125,11 +142,25 @@ RW region from arena_base (0 when the base is gone) and prints one debug line. T
 
 ## xmem_kit_stats(KIT_STATS*)
 
-Diagnostic counters for M0: Maps, IdentityMaps, Unmaps, RelabelRefused, AliasRefused, OutsideArena,
-PagesFromReserve, PagesFromPool. XMEM_KIT_TRACE=1 enables the reservation-selection debug line.
+Diagnostic counters for M0: Maps, Fills, Unmaps, AliasRefused, OutsideArena, PagesFromReserve, PagesFromPool,
+WindowsActivated, IdentityMaps, AliasMirrors, AliasSyncs, AliasLazyArms, AliasLazyFaults. AliasLazyArms counts mirror
+pages armed without a copy, AliasLazyFaults the pages filled on the first fault; xmem_kit_copy_bytes(&u64) reports the
+64 KiB copies done so far. XMEM_KIT_TRACE=1 enables the reservation-selection debug line.
 
 V2 probe result (3 runs, xmem.dll a1eba7e8): v2_base Aliased 9/9 control pass; v2_identity.1 Aliased 3/3;
 Q4 1 GiB Aliased 9/9; dual-VA refused err 50 9/9; stderr import-failure 0.
+
+## Budget guard (ZHA-8599)
+
+`xmem_kit_budget_interval(copied_bytes, frames)` decides one memstats interval against the per-frame copy budget; d3d12_xs
+calls it every memstats interval with `copied_bytes` = xmem copy bytes + ext copy bytes and `frames` = frames presented in
+that interval. Default off. `XMEM_KIT_BUDGET_MB=338` arms it (0 or unset keeps it off); `XMEM_KIT_BUDGET_INTERVALS=N`
+(default 3, range 1..1000) is how many consecutive intervals must exceed the budget. `per_frame = copied_bytes / frames`;
+an interval with `frames == 0` compares `copied_bytes` itself, so a copy burst that presents no frame still counts. Any
+interval under the budget resets the streak. On the trip it writes exactly one line
+`scarlett-kit xmem: budget: EXCEEDED copied_per_frame=<bytes> limit=<bytes> intervals=<N>` to stderr (fallback:
+OutputDebugString) and terminates the process with exit code 77, which the launcher records as `exit=77`. Arming the
+budget without SK_MEMSTATS still counts ext copies (d3d12_xs only suppresses the memstats line).
 
 ## Measurements (arena probe, M9 method, 3 runs; M0 runs)
 
