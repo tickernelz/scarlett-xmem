@@ -80,6 +80,15 @@ typedef struct _KIT_SPAN {
   BOOL Placeholder;
 } KIT_SPAN;
 
+typedef struct _KIT_SPAN_INFO {
+  UINT64 Base;
+  UINT64 Size;
+  ULONG XboxProtection;
+  BOOL Mappable;
+  BOOL InArena;
+  BOOL Placeholder;
+} KIT_SPAN_INFO;
+
 typedef struct _KIT_ROOT {
   PUCHAR Base;
   SIZE_T Size;
@@ -1507,6 +1516,25 @@ __declspec(dllexport) VOID WINAPI xmem_kit_stats(KIT_STATS *stats) {
 __declspec(dllexport) BOOL WINAPI xmem_kit_copy_bytes(UINT64 *out) {
   if (!out) return FALSE;
   *out = (UINT64)InterlockedCompareExchange64(&g_copy_bytes, 0, 0);
+  return TRUE;
+}
+
+__declspec(dllexport) BOOL WINAPI xmem_kit_span_of(UINT64 address, KIT_SPAN_INFO *out) {
+  KIT_SPAN *span;
+  if (!out || !kit_ready()) return FALSE;
+  EnterCriticalSection(&g_lock);
+  span = kit_span_find((PUCHAR)(ULONG_PTR)address);
+  if (!span) {
+    LeaveCriticalSection(&g_lock);
+    return FALSE;
+  }
+  out->Base = (UINT64)(ULONG_PTR)span->Base;
+  out->Size = (UINT64)span->Size;
+  out->XboxProtection = span->XboxProtection;
+  out->Mappable = span->Mappable;
+  out->InArena = span->InArena;
+  out->Placeholder = span->Placeholder;
+  LeaveCriticalSection(&g_lock);
   return TRUE;
 }
 
