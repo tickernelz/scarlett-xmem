@@ -8,11 +8,14 @@ xmem_kit_is_physical_address, xmem_kit_page_of_address, xmem_kit_page_size, xmem
 ## Build and test
 
     heavy --kind build --label run<N>-xmem-build -- bash build.sh
-    XMEM_KIT_ARENA_MB=64 WINEPREFIX=<prefix> WINEDEBUG=-all wine test/xmem_kit_test.exe
+    bash test.sh
 
 build.sh writes xmem.dll (the source of record for the launcher's overlay), libxmem_kit.a,
-exports.txt, objdump-p.txt, xmem.text, and the sha256 of both. Two builds in a row give the same sha256.
+exports.txt, objdump-p.txt, xmem.text, test/xmem_kit_test.exe, and the sha256 of the dll and the .text section.
+Two builds in a row give the same sha256.
+test.sh boots a wine prefix and runs test/xmem_kit_test.exe; it passes with exit 0 and `RESULT: ALL PASSED`.
 The export name table must be alphabetical (GetProcAddress in Wine does a binary search): declare the kit exports in that order.
+`.github/workflows/ci.yml` runs the two builds, the export order check and the host test on every push to main and every pull request.
 
 ## Arena
 
