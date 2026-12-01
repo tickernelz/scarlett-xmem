@@ -1888,38 +1888,38 @@ static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type)
 }
 
 static BOOL kit_hook_title_virtual_free(VOID) {
-  HMODULE exe;
-  PIMAGE_DOS_HEADER dos;
-  PIMAGE_NT_HEADERS nt;
-  PIMAGE_IMPORT_DESCRIPTOR desc;
   BOOL patched = FALSE;
   char line[96];
   LONG state = InterlockedCompareExchange(&g_virtual_free_state, 1, 0);
   if (state != 0) return state == 2;
-  exe = GetModuleHandleA(NULL);
-  if (exe) {
-    dos = (PIMAGE_DOS_HEADER)exe;
-    nt = dos->e_lfanew ? (PIMAGE_NT_HEADERS)((PUCHAR)exe + dos->e_lfanew) : NULL;
-    if (nt && nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress) {
-      desc = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)exe + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
-      for (; desc->Name; desc++) {
-        PIMAGE_THUNK_DATA names = (PIMAGE_THUNK_DATA)((PUCHAR)exe + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-        PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((PUCHAR)exe + desc->FirstThunk);
-        for (; names->u1.AddressOfData; names++, iat++) {
-          PIMAGE_IMPORT_BY_NAME entry;
-          DWORD old = 0;
-          if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
-          entry = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)exe + names->u1.AddressOfData);
-          if (strcmp((const char *)entry->Name, "VirtualFree") != 0) continue;
-          if (!g_virtual_free) g_virtual_free = (KIT_VIRTUAL_FREE)(void (*)(void))iat->u1.Function;
-          if (!VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old)) continue;
-          iat->u1.Function = (ULONG_PTR)(void (*)(void))kit_virtual_free_hook;
-          VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
-          patched = TRUE;
+#ifdef _WIN32
+  {
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (exe) {
+      PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)exe;
+      PIMAGE_NT_HEADERS nt = dos->e_lfanew ? (PIMAGE_NT_HEADERS)((PUCHAR)exe + dos->e_lfanew) : NULL;
+      if (nt && nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress) {
+        PIMAGE_IMPORT_DESCRIPTOR desc = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)exe + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+        for (; desc->Name; desc++) {
+          PIMAGE_THUNK_DATA names = (PIMAGE_THUNK_DATA)((PUCHAR)exe + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+          PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((PUCHAR)exe + desc->FirstThunk);
+          for (; names->u1.AddressOfData; names++, iat++) {
+            PIMAGE_IMPORT_BY_NAME entry;
+            DWORD old = 0;
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            entry = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)exe + names->u1.AddressOfData);
+            if (strcmp((const char *)entry->Name, "VirtualFree") != 0) continue;
+            if (!g_virtual_free) g_virtual_free = (KIT_VIRTUAL_FREE)(void (*)(void))iat->u1.Function;
+            if (!VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old)) continue;
+            iat->u1.Function = (ULONG_PTR)(void (*)(void))kit_virtual_free_hook;
+            VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
+            patched = TRUE;
+          }
         }
       }
     }
   }
+#endif
   InterlockedExchange(&g_virtual_free_state, patched ? 2 : 3);
   _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] virtual free hook patched=%d", patched ? 1 : 0);
   OutputDebugStringA(line);
