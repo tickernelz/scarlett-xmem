@@ -25,6 +25,9 @@ typedef VOID (WINAPI *FN_Stats)(void *);
 typedef ULONG_PTR (WINAPI *FN_Flush)(VOID);
 typedef BOOL (WINAPI *FN_CopyBytes)(UINT64 *);
 typedef BOOL (WINAPI *FN_Budget)(UINT64, UINT64);
+typedef PVOID (WINAPI *FN_AllocDefault)(SIZE_T, ULONGLONG);
+typedef VOID (WINAPI *FN_FreeDefault)(PVOID, ULONGLONG);
+typedef BOOL (WINAPI *FN_IsPhysical)(PVOID);
 
 #define PAGE 0x10000ULL
 #define XMEM_MAPPABLE 0x20ULL
@@ -220,6 +223,35 @@ int main(int argc, char **argv) {
   CHECK(mpp(res, 32, NULL) == res && mpp(res + 32 * PAGE, 32, NULL) == res + 32 * PAGE, "unmap all");
   CHECK(fpp(64, pfn), "free after unmap -> TRUE");
   CHECK(wcount() == 1 && wof((UINT64)(ULONG_PTR)res, &w), "window stays active (committed) after unmapping");
+  {
+    FN_AllocDefault kad = (FN_AllocDefault)(void (*)(void))GetProcAddress(m, "XMemAllocDefault");
+    FN_FreeDefault kfd = (FN_FreeDefault)(void (*)(void))GetProcAddress(m, "XMemFreeDefault");
+    FN_IsPhysical ip = (FN_IsPhysical)(void (*)(void))GetProcAddress(m, "xmem_kit_is_physical_address");
+    PUCHAR pb, pl;
+    ULONG_PTR k;
+    int same = 1;
+    CHECK(kad != NULL && kfd != NULL && ip != NULL, "physical: default allocator exports resolve");
+    pb = (PUCHAR)kad(0x60000, 0xF0814000ULL);
+    CHECK(pb != NULL && ((ULONG_PTR)pb & (PAGE - 1)) == 0, "physical: 384 KiB Audio block is served, 64 KiB aligned");
+    pb[0] = 0xA5;
+    pb[0x5FFFF] = 0x5A;
+    CHECK(pb[0] == 0xA5 && pb[0x5FFFF] == 0x5A, "physical: the block reads back at both ends");
+    CHECK(ip(pb), "physical: the block is an arena physical address");
+    pl = (PUCHAR)kad(0xA00000, 0xF0814000ULL);
+    CHECK(pl != NULL && ((ULONG_PTR)pl & (PAGE - 1)) == 0, "physical: 10 MiB Audio block is served");
+    for (k = 0; k < 160; k++) pl[k * PAGE] = (UCHAR)(k + 1);
+    for (k = 0; k < 160; k++) if (pl[k * PAGE] != (UCHAR)(k + 1)) same = 0;
+    CHECK(same, "physical: every page of the 10 MiB block reads back");
+    kfd(pl, 0xF0814000ULL);
+    pl = (PUCHAR)kad(0xA00000, 0xF0814000ULL);
+    CHECK(pl != NULL, "physical: the freed 10 MiB block is reusable at once");
+    same = 1;
+    for (k = 0; k < 160; k++) if (pl[k * PAGE] != 0) same = 0;
+    CHECK(same, "physical: the reused block reads zeroes, not the previous bytes");
+    kfd(pl, 0xF0814000ULL);
+    kfd(pb, 0xF0814000ULL);
+    CHECK(kad(0x1000000000ULL, 0xF0814000ULL) == NULL, "physical: a block beyond the arena is refused with NULL");
+  }
   {
     ULONG_PTR big[65536], nb = 32753, nb2 = 44113, big2[65536];
     PUCHAR r196, piece;

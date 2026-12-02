@@ -174,9 +174,7 @@ __declspec(dllexport) PVOID WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attri
   PUCHAR block;
   PUCHAR user;
   if (memory_type >= XALLOC_MEMTYPE_PHYSICAL_MIN && memory_type <= XALLOC_MEMTYPE_PHYSICAL_MAX) {
-    kit_report_failure("XMemAllocDefault: physical memory types are not served by the default allocator", ERROR_NOT_SUPPORTED);
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return NULL;
+    return kit_phys_alloc(size, alignment);
   }
   if (alignment <= 16) {
     PVOID p = HeapAlloc(g_heap, HEAP_ZERO_MEMORY, size ? size : 1);
@@ -199,8 +197,15 @@ __declspec(dllexport) PVOID WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attri
 }
 
 __declspec(dllexport) VOID WINAPI XMemFreeDefault(PVOID address, ULONGLONG attributes) {
-  SIZE_T alignment = kit_xalloc_alignment(attributes);
+  ULONGLONG memory_type = (attributes >> XALLOC_MEMORY_TYPE_SHIFT) & 0xF;
+  SIZE_T alignment;
   if (!address) return;
+  if (kit_phys_free(address)) return;
+  if (memory_type >= XALLOC_MEMTYPE_PHYSICAL_MIN && memory_type <= XALLOC_MEMTYPE_PHYSICAL_MAX) {
+    kit_report_failure("XMemFreeDefault: address is not an allocated physical block", ERROR_INVALID_ADDRESS);
+    return;
+  }
+  alignment = kit_xalloc_alignment(attributes);
   HeapFree(g_heap, 0, alignment <= 16 ? address : (PVOID)((SIZE_T *)address)[-1]);
 }
 
@@ -277,6 +282,7 @@ static VOID kit_shutdown(void) {
   ULONG i;
   ULONG_PTR p;
   if (g_state != KIT_STATE_READY) return;
+  kit_phys_shutdown();
   for (i = 0; i < g_root_count; i++) {
     r = &g_root[i];
     for (p = 0; p < r->Pages; p++) if (r->Store && r->Store[p]) HeapFree(g_heap, 0, r->Store[p]);

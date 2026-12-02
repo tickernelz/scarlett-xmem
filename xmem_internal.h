@@ -270,6 +270,9 @@ __declspec(dllexport) PVOID WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attri
 __declspec(dllexport) VOID WINAPI XMemFreeDefault(PVOID address, ULONGLONG attributes);
 __declspec(dllexport) PVOID WINAPI XMemAlloc(SIZE_T size, ULONGLONG attributes);
 __declspec(dllexport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes);
+PVOID kit_phys_alloc(SIZE_T size, SIZE_T alignment);
+BOOL kit_phys_free(PVOID address);
+VOID kit_phys_shutdown(void);
 BOOL kit_ready(void);
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved);
 
