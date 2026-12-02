@@ -78,6 +78,29 @@ Where help is wanted:
 - **The budget guard in a real run.** The guard is proven on the CPU test; arming it in a game run needs the graphics shim's memstats call.
 - **Another card.** Every number here is from one AMD GPU. A run log from NVIDIA or Intel, even a failing one, is evidence.
 
-## `06 / license`
+## `06 / compared with other projects`
 
-MIT, see [LICENSE](LICENSE). The GDKX headers are not part of this repository.
+Unified memory is where the ports diverge most. [TuxBox](https://github.com/brcly/TuxBox) maps one page at two addresses through a vectored handler, promotes the backing to a section when the CPU writes, and tells the GPU side the backing changed (`DESIGN.md` fact F10, TuxBox `f7afdd1` `private_views.rs:1-2` and `backing.rs:170`). The other route is a section mapped at two views, which this repository started from (the M1 design). Both were measured here:
+
+| Approach | What the GPU reads | Result on this box |
+| --- | --- | --- |
+| One pagefile section at two views | zeros: the host-pointer import falls back without an error | Substituted 27/27 across the measured forms (`DESIGN.md` F6 for the definition, section 2 for the count) |
+| A private page promoted to a section on write (TuxBox) | the section's pages, after the handler fires | needs the handler: no Win32 call maps one private page at two VAs (F10) |
+| This arena: private memory, PFN tokens, windows | the same physical pages the CPU wrote through the VA | Aliased 9/9 on the probe, negative control passes (`02 / status`) |
+
+The control difference is in the details that only show up in a measurement. A heap must start at its `AllocationBase`, be one committed region and stay within the size ceiling measured in F8; the low reservation must sit below 4 GiB because the game's own mappable allocations do (section 6); and a PFN is a token rather than `pfn-1 == slot`, because the game allocates 11,361 pages before it maps a range (`DESIGN.md` section 2, where a PFN becomes a token). Each of those is a decision with the run that forced it, and each is fixable in `xmem_arena.c` or `xmem_pages.c` here rather than in another project's fork. Honest limit: the game's own canary still reports `gpu_alias=0`, the blocker is outside this repository, and no frame has been presented, so the design argument is not yet a measured win.
+
+## `07 / credits`
+
+| Project | License | Used for |
+| --- | --- | --- |
+| [TuxBox](https://github.com/brcly/TuxBox) `f7afdd1` | Apache-2.0 | reference only: the vectored-handler and backing-promotion approach (`DESIGN.md` F10); no code copied |
+| [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) | LGPL-2.1 | the heap and host-pointer contract measured in `DESIGN.md` F5-F7; not vendored, not linked |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) RADV 26.2.7 | MIT | the driver measured in `DESIGN.md` F7; not vendored |
+| [Wine](https://gitlab.winehq.org/wine/wine) 11.21 | LGPL-2.1 or later | the test prefix of `test.sh` and the game; not vendored |
+
+Nothing in this repository is third-party source: `build.sh` and `test.sh` need only mingw-w64 and Wine.
+
+## `08 / license`
+
+MIT, see [LICENSE](LICENSE). The GDKX headers and the game binaries are not part of this repository.
