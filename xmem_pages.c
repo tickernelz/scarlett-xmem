@@ -158,7 +158,7 @@ static BOOL kit_map_one(PUCHAR page, ULONG_PTR pfn) {
     }
     r->SlotState[slot] = KIT_SLOT_MAPPED;
     r->SlotUsed[slot] = 1;
-    r->SlotAlias[slot] = 1;
+    r->SlotAlias[slot] = KIT_ALIAS_WATCHED;
     r->SlotLazy[slot] = (UCHAR)(lazy ? KIT_SLOT_LAZY_ARMED : KIT_SLOT_EAGER);
     r->SlotPfn[slot] = pfn;
     owner->MapCount[i]++;

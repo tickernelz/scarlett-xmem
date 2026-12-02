@@ -25,6 +25,10 @@ static UINT32 g_adopted_peak;
 static KIT_WINDOW_RELEASED g_adopted_watch;
 static KIT_VIRTUAL_FREE g_virtual_free;
 static volatile LONG g_virtual_free_state;
+static KIT_READ_FILE g_read_file;
+static KIT_QUERY_FILE g_query_file;
+static volatile LONG g_read_file_calls;
+static volatile LONG g_read_file_state;
 
 static ULONG kit_adopted_limit(VOID) {
   char text[16];
@@ -356,39 +360,86 @@ static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type)
   return ok;
 }
 
-BOOL kit_hook_title_virtual_free(VOID) {
+static BOOL kit_handle_synchronous(HANDLE file) {
+  ULONG_PTR status_block[2] = {0, 0};
+  ULONG mode = 0;
+  if (!g_query_file || g_query_file(file, status_block, &mode, sizeof mode, 16) < 0) return FALSE;
+  return (mode & 0x30) != 0;
+}
+
+static BOOL WINAPI kit_read_file_hook(HANDLE file, PVOID buffer, DWORD bytes, PDWORD read, LPOVERLAPPED overlapped) {
+  BOOL synchronous, ok;
+  DWORD error;
+  SIZE_T written = 0;
+  ULONG_PTR opened;
+  LONG calls;
+  if (!g_read_file) {
+    SetLastError(ERROR_INVALID_FUNCTION);
+    return FALSE;
+  }
+  if (!buffer || !bytes || g_state != KIT_STATE_READY || !kit_alias_touches(buffer, bytes)) return g_read_file(file, buffer, bytes, read, overlapped);
+  synchronous = kit_handle_synchronous(file);
+  opened = kit_alias_prepare_write(buffer, bytes, synchronous);
+  ok = g_read_file(file, buffer, bytes, read, overlapped);
+  error = GetLastError();
+  if (ok) written = read ? (SIZE_T)*read : overlapped ? (SIZE_T)overlapped->InternalHigh : 0;
+  if (synchronous) kit_alias_finish_write(buffer, bytes, written);
+  calls = InterlockedIncrement(&g_read_file_calls);
+  if (opened && (calls & (calls - 1)) == 0) kit_note("read file into mirror pages: calls, pages opened by this call", (ULONGLONG)calls, (ULONGLONG)opened);
+  SetLastError(error);
+  return ok;
+}
+
+static BOOL kit_patch_title_import(const char *name, ULONG_PTR hook, ULONG_PTR *original) {
   BOOL patched = FALSE;
-  char line[96];
-  LONG state = InterlockedCompareExchange(&g_virtual_free_state, 1, 0);
-  if (state != 0) return state == 2;
 #ifdef _WIN32
-  {
-    HMODULE exe = GetModuleHandleA(NULL);
-    if (exe) {
-      PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)exe;
-      PIMAGE_NT_HEADERS nt = dos->e_lfanew ? (PIMAGE_NT_HEADERS)((PUCHAR)exe + dos->e_lfanew) : NULL;
-      if (nt && nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress) {
-        PIMAGE_IMPORT_DESCRIPTOR desc = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)exe + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
-        for (; desc->Name; desc++) {
-          PIMAGE_THUNK_DATA names = (PIMAGE_THUNK_DATA)((PUCHAR)exe + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-          PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((PUCHAR)exe + desc->FirstThunk);
-          for (; names->u1.AddressOfData; names++, iat++) {
-            PIMAGE_IMPORT_BY_NAME entry;
-            DWORD old = 0;
-            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
-            entry = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)exe + names->u1.AddressOfData);
-            if (strcmp((const char *)entry->Name, "VirtualFree") != 0) continue;
-            if (!g_virtual_free) g_virtual_free = (KIT_VIRTUAL_FREE)(void (*)(void))iat->u1.Function;
-            if (!VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old)) continue;
-            iat->u1.Function = (ULONG_PTR)(void (*)(void))kit_virtual_free_hook;
-            VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
-            patched = TRUE;
-          }
+  HMODULE exe = GetModuleHandleA(NULL);
+  if (exe) {
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)exe;
+    PIMAGE_NT_HEADERS nt = dos->e_lfanew ? (PIMAGE_NT_HEADERS)((PUCHAR)exe + dos->e_lfanew) : NULL;
+    if (nt && nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress) {
+      PIMAGE_IMPORT_DESCRIPTOR desc = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)exe + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+      for (; desc->Name; desc++) {
+        PIMAGE_THUNK_DATA names = (PIMAGE_THUNK_DATA)((PUCHAR)exe + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((PUCHAR)exe + desc->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++) {
+          PIMAGE_IMPORT_BY_NAME entry;
+          DWORD old = 0;
+          if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+          entry = (PIMAGE_IMPORT_BY_NAME)((PUCHAR)exe + names->u1.AddressOfData);
+          if (strcmp((const char *)entry->Name, name) != 0) continue;
+          if (!*original) *original = iat->u1.Function;
+          if (!VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old)) continue;
+          iat->u1.Function = hook;
+          VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
+          patched = TRUE;
         }
       }
     }
   }
 #endif
+  return patched;
+}
+
+BOOL kit_hook_title_read_file(VOID) {
+  BOOL patched;
+  char line[96];
+  LONG state = InterlockedCompareExchange(&g_read_file_state, 1, 0);
+  if (state != 0) return state == 2;
+  g_query_file = (KIT_QUERY_FILE)(void (*)(void))GetProcAddress(GetModuleHandleA("ntdll"), "NtQueryInformationFile");
+  patched = kit_patch_title_import("ReadFile", (ULONG_PTR)(void (*)(void))kit_read_file_hook, (ULONG_PTR *)&g_read_file);
+  InterlockedExchange(&g_read_file_state, patched ? 2 : 3);
+  _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] read file hook patched=%d", patched ? 1 : 0);
+  OutputDebugStringA(line);
+  return patched;
+}
+
+BOOL kit_hook_title_virtual_free(VOID) {
+  BOOL patched;
+  char line[96];
+  LONG state = InterlockedCompareExchange(&g_virtual_free_state, 1, 0);
+  if (state != 0) return state == 2;
+  patched = kit_patch_title_import("VirtualFree", (ULONG_PTR)(void (*)(void))kit_virtual_free_hook, (ULONG_PTR *)&g_virtual_free);
   InterlockedExchange(&g_virtual_free_state, patched ? 2 : 3);
   _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] virtual free hook patched=%d", patched ? 1 : 0);
   OutputDebugStringA(line);

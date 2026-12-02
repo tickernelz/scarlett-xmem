@@ -213,6 +213,71 @@ int main(int argc, char **argv) {
     printf("     alias arms=%llu lazy faults=%llu\n", (unsigned long long)st.AliasLazyArms, (unsigned long long)st.AliasLazyFaults);
     res2[11] = (UCHAR)~res2[11];
     CHECK(flush() >= 1 && res[11] == res2[11], "mirror: flush writes a dirty mirror page back to the canonical page");
+    {
+      static UCHAR file_bytes[2 * 65536];
+      char dir[MAX_PATH], name[MAX_PATH];
+      HANDLE fh;
+      DWORD wrote = 0, got = 0, err;
+      OVERLAPPED at;
+      BOOL ok;
+      for (k = 0; k < sizeof file_bytes; k++) file_bytes[k] = (UCHAR)(k * 13 + 1);
+      GetTempPathA(sizeof dir, dir);
+      GetTempFileNameA(dir, "xmr", 0, name);
+      fh = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      CHECK(fh != INVALID_HANDLE_VALUE && WriteFile(fh, file_bytes, sizeof file_bytes, &wrote, NULL) && wrote == sizeof file_bytes, "mirror read: temp file written");
+      CHECK(mpp(res2 + PAGE, 2, pfn + 1) == res2 + PAGE, "mirror read: map two untouched mirror pages of mapped pfns");
+      ZeroMemory(&at, sizeof at);
+      ok = ReadFile(fh, res2 + PAGE, sizeof file_bytes, &got, &at);
+      err = ok ? 0 : GetLastError();
+      printf("     ReadFile into mirror pages -> %d got=%lu error=%lu\n", ok, (unsigned long)got, (unsigned long)err);
+      CHECK(ok && got == sizeof file_bytes && memcmp(res2 + PAGE, file_bytes, sizeof file_bytes) == 0, "mirror read: ReadFile into mirror pages lands the file bytes");
+      CHECK(flush() >= 2 && memcmp(res + PAGE, file_bytes, sizeof file_bytes) == 0, "mirror read: flush carries the read bytes to the canonical pages");
+      CloseHandle(fh);
+      DeleteFileA(name);
+      CHECK(mpp(res2 + PAGE, 2, NULL) == res2 + PAGE, "mirror read: unmap the mirror pages");
+    }
+    {
+      static UCHAR tail_bytes[2 * 65536 + 100];
+      char dir[MAX_PATH], name[MAX_PATH];
+      HANDLE fh, ah, ev;
+      DWORD wrote = 0, got = 0;
+      OVERLAPPED at;
+      BOOL ok;
+      int tail_ok = 1;
+      for (k = 0; k < sizeof tail_bytes; k++) tail_bytes[k] = (UCHAR)(k * 7 + 5);
+      for (k = PAGE; k < 4 * PAGE; k++) res[k] = 0x6b;
+      GetTempPathA(sizeof dir, dir);
+      GetTempFileNameA(dir, "xmt", 0, name);
+      fh = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      CHECK(fh != INVALID_HANDLE_VALUE && WriteFile(fh, tail_bytes, sizeof tail_bytes, &wrote, NULL) && wrote == sizeof tail_bytes, "mirror short read: file of two pages and 100 bytes written");
+      CHECK(mpp(res2 + PAGE, 3, pfn + 1) == res2 + PAGE, "mirror short read: map three untouched mirror pages");
+      ZeroMemory(&at, sizeof at);
+      ok = ReadFile(fh, res2 + PAGE, (DWORD)(3 * PAGE), &got, &at);
+      printf("     ReadFile of three pages past the end of a shorter file -> %d got=%lu\n", ok, (unsigned long)got);
+      CHECK(ok && got == sizeof tail_bytes && memcmp(res2 + PAGE, tail_bytes, sizeof tail_bytes) == 0, "mirror short read: the file bytes land");
+      for (k = sizeof tail_bytes; k < 3 * PAGE; k++) if (res2[PAGE + k] != 0x6b) { tail_ok = 0; break; }
+      CHECK(tail_ok, "mirror short read: the unread rest of the last page keeps the canonical bytes");
+      CHECK(mpp(res2 + PAGE, 3, NULL) == res2 + PAGE, "mirror short read: unmap");
+      CloseHandle(fh);
+      ah = CreateFileA(name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+      ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+      CHECK(ah != INVALID_HANDLE_VALUE && ev != NULL, "mirror async read: overlapped handle opened");
+      CHECK(mpp(res2 + PAGE, 3, pfn + 1) == res2 + PAGE, "mirror async read: map three untouched mirror pages");
+      ZeroMemory(&at, sizeof at);
+      at.hEvent = ev;
+      got = 0;
+      ok = ReadFile(ah, res2 + PAGE, (DWORD)(3 * PAGE), NULL, &at);
+      if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(ah, &at, &got, TRUE);
+      else if (ok) GetOverlappedResult(ah, &at, &got, FALSE);
+      printf("     overlapped ReadFile into mirror pages -> %d got=%lu\n", ok, (unsigned long)got);
+      tail_ok = 1;
+      for (k = sizeof tail_bytes; k < 3 * PAGE; k++) if (res2[PAGE + k] != 0x6b) { tail_ok = 0; break; }
+      CHECK(ok && got == sizeof tail_bytes && memcmp(res2 + PAGE, tail_bytes, sizeof tail_bytes) == 0 && tail_ok, "mirror async read: the file bytes land and the rest keeps the canonical bytes");
+      CHECK(mpp(res2 + PAGE, 3, NULL) == res2 + PAGE, "mirror async read: unmap");
+      CloseHandle(ah);
+      CloseHandle(ev);
+      DeleteFileA(name);
+    }
     CHECK(mpp(res2, 1, NULL) == res2, "mirror: unmap the second VA");
   }
   { PVOID sva[1]; ULONG_PTR sp[1]; sva[0] = res + 5 * PAGE; sp[0] = 0;
@@ -296,6 +361,71 @@ int main(int argc, char **argv) {
     piece[7] = 0x77;
     CHECK(rs((ULONG_PTR)big2[0]) == piece, "resolve(pfn) == piece");
     CHECK(mpp(piece, 752, NULL) == piece && fpp(nb2, big2) && fpp(nb, big), "unmap + free all");
+  }
+  { char rb[32]; DWORD rn = GetEnvironmentVariableA("XMEM_KIT_BENCH_READ_PAGES", rb, sizeof rb);
+    if (rn > 0 && rn < sizeof rb && mirror_mode && !adaptive_mode) {
+      ULONG_PTR np = (ULONG_PTR)strtoul(rb, NULL, 10), got = np, *bp, k;
+      SIZE_T bytes = (SIZE_T)np * (SIZE_T)PAGE;
+      PUCHAR A, B, plain, cold, src;
+      LARGE_INTEGER f, t0, t1, t2, t3, t4, t5, t6, t7;
+      char dir[MAX_PATH], name[MAX_PATH];
+      HANDLE fh;
+      DWORD done = 0;
+      OVERLAPPED at;
+      BOOL ok_a, ok_c, ok_b;
+      FN_Flush flush = (FN_Flush)(void (*)(void))GetProcAddress(m, "xmem_kit_alias_flush");
+      QueryPerformanceFrequency(&f);
+      bp = (ULONG_PTR *)malloc((size_t)np * sizeof bp[0]);
+      plain = (PUCHAR)VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+      src = (PUCHAR)VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+      cold = (PUCHAR)VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+      REQUIRE(bp && plain && cold && src && np > 0, "read bench: buffers");
+      for (k = 0; k < bytes; k += 4096) src[k] = (UCHAR)(k >> 12), src[k + 7] = 0x3c;
+      GetTempPathA(sizeof dir, dir);
+      GetTempFileNameA(dir, "xmb", 0, name);
+      fh = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      REQUIRE(fh != INVALID_HANDLE_VALUE && WriteFile(fh, src, (DWORD)bytes, &done, NULL) && done == bytes, "read bench: file written");
+      CHECK(app(0, &got, bp) && got == np, "read bench: allocate the page pool");
+      A = (PUCHAR)va(NULL, np * PAGE, 0x42000, XMEM_32BIT, 0x1);
+      CHECK(A && va(A, np * PAGE, 0x20406000, 0x24, 0x4) == A && mpp(A, np, bp) == A, "read bench: canonical pages mapped");
+      for (k = 0; k < np; k++) memset(A + k * PAGE, 0x11, (size_t)PAGE);
+      B = (PUCHAR)va(NULL, np * PAGE, 0x42000, XMEM_32BIT, 0x1);
+      CHECK(B && va(B, np * PAGE, 0x20406000, 0x24, 0x4) == B && mpp(B, np, bp) == B, "read bench: mirror pages mapped, untouched");
+      ZeroMemory(&at, sizeof at);
+      ReadFile(fh, plain, (DWORD)bytes, &done, &at);
+      ZeroMemory(&at, sizeof at);
+      QueryPerformanceCounter(&t0);
+      ok_a = ReadFile(fh, plain, (DWORD)bytes, &done, &at) && done == bytes;
+      QueryPerformanceCounter(&t1);
+      ZeroMemory(&at, sizeof at);
+      QueryPerformanceCounter(&t6);
+      ok_a = ok_a && ReadFile(fh, cold, (DWORD)bytes, &done, &at) && done == bytes;
+      QueryPerformanceCounter(&t7);
+      ZeroMemory(&at, sizeof at);
+      QueryPerformanceCounter(&t2);
+      ok_c = ReadFile(fh, B, (DWORD)bytes, &done, &at) && done == bytes;
+      QueryPerformanceCounter(&t3);
+      ZeroMemory(&at, sizeof at);
+      QueryPerformanceCounter(&t4);
+      ok_b = ReadFile(fh, B, (DWORD)bytes, &done, &at) && done == bytes;
+      QueryPerformanceCounter(&t5);
+      printf("BENCH_READ plain_first_touch_ms=%.2f (%.0f MB/s)\n", ms(t6, t7, &f), bytes / 1048576.0 / (ms(t6, t7, &f) / 1000.0));
+      printf("BENCH_READ pages=%llu bytes=%llu plain_ms=%.2f (%.0f MB/s) mirror_untouched_ms=%.2f (%.0f MB/s) mirror_open_ms=%.2f (%.0f MB/s)\n",
+             (unsigned long long)np, (unsigned long long)bytes,
+             ms(t0, t1, &f), bytes / 1048576.0 / (ms(t0, t1, &f) / 1000.0),
+             ms(t2, t3, &f), bytes / 1048576.0 / (ms(t2, t3, &f) / 1000.0),
+             ms(t4, t5, &f), bytes / 1048576.0 / (ms(t4, t5, &f) / 1000.0));
+      CHECK(ok_a && ok_c && ok_b, "read bench: all three reads complete");
+      CHECK(memcmp(B, src, bytes) == 0, "read bench: mirror pages hold the file bytes");
+      CHECK(flush() >= np && memcmp(A, src, bytes) == 0, "read bench: flush carries them to the canonical pages");
+      CloseHandle(fh);
+      DeleteFileA(name);
+      CHECK(mpp(B, np, NULL) == B && mpp(A, np, NULL) == A && fpp(np, bp), "read bench: unmap and free");
+      VirtualFree(plain, 0, MEM_RELEASE);
+      VirtualFree(cold, 0, MEM_RELEASE);
+      VirtualFree(src, 0, MEM_RELEASE);
+      free(bp);
+    }
   }
   { char bb[32]; DWORD bn = GetEnvironmentVariableA("XMEM_KIT_BENCH_PAGES", bb, sizeof bb);
     if (bn > 0 && bn < sizeof bb && mirror_mode && !adaptive_mode) {

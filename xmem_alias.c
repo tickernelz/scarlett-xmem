@@ -74,6 +74,7 @@ BOOL kit_alias_write_back(KIT_ROOT *r, ULONG_PTR slot) {
     kit_report_failure("alias write back: re-arm", GetLastError());
     return FALSE;
   }
+  r->SlotAlias[slot] = KIT_ALIAS_WATCHED;
   g_stats.AliasSyncs++;
   return TRUE;
 }
@@ -118,12 +119,21 @@ static BOOL kit_alias_lazy_fill(KIT_ROOT *r, ULONG_PTR slot) {
   return TRUE;
 }
 
+static BOOL kit_alias_open_page(KIT_ROOT *r, ULONG_PTR slot, ULONG_PTR page_at, BOOL write) {
+  DWORD old = 0;
+  if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
+    if (!kit_alias_lazy_fill(r, slot)) return FALSE;
+    if (!write) return TRUE;
+  }
+  if (!VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return FALSE;
+  r->SlotAlias[slot] = KIT_ALIAS_OPEN;
+  return TRUE;
+}
 
 LONG CALLBACK kit_alias_veh(EXCEPTION_POINTERS *info) {
   EXCEPTION_RECORD *rec;
   ULONG_PTR at, page_at;
   ULONG i;
-  DWORD old = 0;
   if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
   rec = info->ExceptionRecord;
   if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
@@ -136,15 +146,94 @@ LONG CALLBACK kit_alias_veh(EXCEPTION_POINTERS *info) {
     if (page_at < (ULONG_PTR)r->Base || page_at >= (ULONG_PTR)r->Base + r->Size) continue;
     slot = kit_slot_of(r, (PUCHAR)page_at);
     if (!r->SlotAlias || !r->SlotAlias[slot]) return EXCEPTION_CONTINUE_SEARCH;
-    if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
-      if (!kit_alias_lazy_fill(r, slot)) return EXCEPTION_CONTINUE_SEARCH;
-      if (rec->ExceptionInformation[0] != 0 && !VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
-      return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if (!VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
-    return EXCEPTION_CONTINUE_EXECUTION;
+    return kit_alias_open_page(r, slot, page_at, rec->ExceptionInformation[0] != 0) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
   }
   return EXCEPTION_CONTINUE_SEARCH;
+}
+
+BOOL kit_alias_touches(PVOID at, SIZE_T bytes) {
+  ULONG_PTR begin = (ULONG_PTR)at;
+  ULONG_PTR end = begin + bytes;
+  ULONG i;
+  if (!bytes || end < begin) return FALSE;
+  for (i = 0; i < g_root_count; i++) {
+    ULONG_PTR lo = (ULONG_PTR)g_root[i].Base;
+    if (g_root[i].SlotAlias && end > lo && begin < lo + g_root[i].Size) return TRUE;
+  }
+  return FALSE;
+}
+
+static VOID kit_alias_open_run(ULONG_PTR from, ULONG_PTR to) {
+  DWORD old = 0;
+  if (from && to > from && !VirtualProtect((PVOID)from, (SIZE_T)(to - from), PAGE_READWRITE, &old))
+    kit_report_failure("alias: open pages for a read", GetLastError());
+}
+
+ULONG_PTR kit_alias_prepare_write(PVOID at, SIZE_T bytes, BOOL skip_covered) {
+  ULONG_PTR begin = (ULONG_PTR)at & ~(ULONG_PTR)(KIT_PAGE - 1);
+  ULONG_PTR end = (ULONG_PTR)at + bytes;
+  ULONG_PTR opened = 0;
+  ULONG i;
+  if (!bytes || end < (ULONG_PTR)at) return 0;
+  for (i = 0; i < g_root_count; i++) {
+    KIT_ROOT *r = &g_root[i];
+    ULONG_PTR lo = (ULONG_PTR)r->Base;
+    ULONG_PTR hi = lo + r->Size;
+    ULONG_PTR page, run = 0;
+    if (!r->SlotAlias || end <= lo || begin >= hi) continue;
+    for (page = begin < lo ? lo : begin; page < end && page < hi; page += KIT_PAGE) {
+      ULONG_PTR slot = kit_slot_of(r, (PUCHAR)page);
+      if (r->SlotAlias[slot] != KIT_ALIAS_WATCHED) {
+        kit_alias_open_run(run, page);
+        run = 0;
+        continue;
+      }
+      if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
+        if (skip_covered && page >= (ULONG_PTR)at && page + KIT_PAGE <= end) {
+          r->SlotLazy[slot] = KIT_SLOT_LAZY_PENDING;
+        } else if (!kit_alias_lazy_fill(r, slot)) {
+          kit_alias_open_run(run, page);
+          run = 0;
+          continue;
+        }
+      }
+      r->SlotAlias[slot] = KIT_ALIAS_OPEN;
+      opened++;
+      if (!run) run = page;
+    }
+    kit_alias_open_run(run, page < hi ? page : hi);
+  }
+  return opened;
+}
+
+VOID kit_alias_finish_write(PVOID at, SIZE_T bytes, SIZE_T written) {
+  ULONG_PTR begin = (ULONG_PTR)at & ~(ULONG_PTR)(KIT_PAGE - 1);
+  ULONG_PTR end = (ULONG_PTR)at + bytes;
+  ULONG_PTR landed = (ULONG_PTR)at + (written < bytes ? written : bytes);
+  ULONG i;
+  if (!bytes || end < (ULONG_PTR)at) return;
+  for (i = 0; i < g_root_count; i++) {
+    KIT_ROOT *r = &g_root[i];
+    ULONG_PTR lo = (ULONG_PTR)r->Base;
+    ULONG_PTR hi = lo + r->Size;
+    ULONG_PTR page;
+    if (!r->SlotAlias || end <= lo || begin >= hi) continue;
+    for (page = begin < lo ? lo : begin; page < end && page < hi; page += KIT_PAGE) {
+      ULONG_PTR slot = kit_slot_of(r, (PUCHAR)page);
+      if (r->SlotLazy[slot] != KIT_SLOT_LAZY_PENDING) continue;
+      if (landed < page + KIT_PAGE) {
+        KIT_ROOT *owner = kit_root_of_pfn(r->SlotPfn[slot]);
+        ULONG_PTR k = kit_pfn_index(r->SlotPfn[slot]);
+        PUCHAR src = owner->Home[k] ? (PUCHAR)owner->Home[k] : owner->Store[k];
+        SIZE_T keep = landed > page ? (SIZE_T)(landed - page) : 0;
+        if (src && src != (PUCHAR)page) memcpy((PUCHAR)page + keep, src + keep, (SIZE_T)KIT_PAGE - keep);
+        else if (!src) RtlZeroMemory((PUCHAR)page + keep, (SIZE_T)KIT_PAGE - keep);
+        kit_count_copy();
+      }
+      r->SlotLazy[slot] = KIT_SLOT_LAZY_FILLED;
+      g_stats.AliasLazyFaults++;
+    }
+  }
 }
 
 BOOL kit_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {

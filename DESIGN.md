@@ -315,11 +315,11 @@ xmem.dll is built from one file per responsibility. No file owns behaviour that 
 
 | file | lines | owns |
 | --- | --- | --- |
-| xmem_internal.h | 279 | shared constants, types, global state, prototypes |
+| xmem_internal.h | 288 | shared constants, types, global state, prototypes |
 | xmem_arena.c | 659 | global state, debug lines, budget config, arena reservations, spans, window activation, placeholder replace, XMemVirtualAlloc |
-| xmem_pages.c | 646 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter, physical XMemAllocDefault blocks |
-| xmem_alias.c | 194 | lazy and eager mirror, write watch, VEH, alias flush bookkeeping |
-| xmem_adopt.c | 396 | adopted game reservations, VirtualFree hook, window accessors and their exports |
+| xmem_pages.c | 668 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter, physical XMemAllocDefault blocks |
+| xmem_alias.c | 283 | lazy and eager mirror, write watch, VEH, opening mirror pages before a kernel write, alias flush bookkeeping |
+| xmem_adopt.c | 447 | adopted game reservations, title import patching (VirtualFree and ReadFile hooks), window accessors and their exports |
 | xmem_exports.c | 325 | stats, transfer and tools stubs, XMemAlloc and XMemFree, XAlloc alignment, DllMain |
 
 The split is a move: every function body is the pre-split body line for line. Only linkage changed (a helper that crosses a
@@ -331,3 +331,52 @@ File-size budget: `tools/check-file-size.sh` fails a tracked file above 2000 lin
 and warns above the 1000-line target. CI runs it plus a negative control: 2100 lines fails, 1100 lines warns, and an
 allow-listed 2100-line file passes.
 
+## 17. File reads into mirror pages (2026-12-03)
+
+A mirror page is PAGE_NOACCESS (lazy) or PAGE_READONLY (filled, write watch) until the VEH opens it. The VEH only sees
+faults raised by user-mode code. A ReadFile into such a page is written by the kernel (pread), which takes no fault the
+VEH can serve: Wine returns STATUS_ACCESS_VIOLATION and ReadFile fails with 998 (ERROR_NOACCESS).
+
+The title hit this on its first boot. Its loader reads `G:\shaders.rpf` with `ReadFile(handle, 0x7FF420000000,
+271044608, &got, &ov)` into 4,136 freshly mapped mirror pages; /proc/<pid>/maps showed the whole range `---p`. The
+title's read loop (game rva 0x140314200) only stops on errors 6, 38 and 87, so 998 became `Sleep(1)` and a retry, about
+780 times a second (117,014 calls in 150 s under WINEDEBUG=+file), and the game stayed on a black loading screen.
+
+Fix: with XMEM_KIT_ALIAS set to mirror, eager or adaptive, DllMain patches the title's ReadFile import, like the
+VirtualFree hook (section 15; both go through one import patcher that stores the original pointer before it writes
+the IAT). A read whose destination misses every root costs one range compare per root and goes straight through.
+Otherwise, before the real ReadFile, the hook opens every watched mirror page of the destination:
+
+- A slot records whether its page is open: `SlotAlias` is 1 (watched: PAGE_NOACCESS or PAGE_READONLY) or 2 (open,
+  PAGE_READWRITE, dirty). The VEH write path and the hook set 2; the write-back that re-arms a page to read-only sets
+  1 again. An open page is skipped, so a second read into the same pages makes no VirtualProtect call.
+- Contiguous pages are opened with one VirtualProtect per run, not one per page.
+- A lazy page that the read covers completely is not filled from its canonical page first, when the handle is
+  synchronous (`NtQueryInformationFile` FileModeInformation, one call per such read). After ReadFile returns, the
+  bytes the read did not write (a short read at end of file, or a failed read) are copied from the canonical page,
+  so the page ends exactly as a CPU write of the returned bytes would leave it. A partly covered page, or any page
+  under an asynchronous handle, is filled first as before, because an overlapped read can land after the call
+  returns.
+
+The hook logs `read file into mirror pages: calls, pages opened by this call` at the 1st, 2nd, 4th, ... such read.
+
+Host evidence (`test/xmem_kit_test.c`, mirror block): a 128 KiB file is read with ReadFile into two untouched mirror
+pages, then flushed. Before the hook: `ReadFile into mirror pages -> 0 got=0 error=998` in mirror, eager and adaptive.
+With the hook: `-> 1 got=131072 error=0`, the bytes match the file and the canonical pages hold them after the flush.
+Checks: mirror 117, eager 117, adaptive 209, no alias 99, all passed. They include a read of three mirror pages from a
+file two pages and 100 bytes long, whose unread rest must keep the canonical bytes (with the repair disabled this
+check fails: `FAIL mirror short read: the unread rest of the last page keeps the canonical bytes`), and the same read
+through an overlapped handle.
+
+Cost (`XMEM_KIT_ARENA_MB=1024 XMEM_KIT_BENCH_READ_PAGES=1024 XMEM_KIT_ALIAS=mirror bash test.sh`, one 64 MiB ReadFile
+from a file in the page cache, three runs each, ms):
+
+| destination | first hook (206873b) | this design |
+| --- | --- | --- |
+| plain buffer, already touched | 7.1-10.4 | 7.3-9.2 |
+| plain buffer, first touch | 27.8-29.9 | 28.2-30.4 |
+| mirror pages, untouched (lazy) | 39.1-41.5 | 29.1-31.1 |
+| mirror pages, already open | 7.4-9.0 | 8.4-9.2 |
+
+An untouched mirror read now costs what a first-touch read of a plain buffer costs (the kernel faults the pages in
+either way); the 64 KiB canonical copy per page is gone. An open mirror read costs what a plain read costs.
