@@ -350,7 +350,13 @@ Otherwise, before the real ReadFile, the hook opens every watched mirror page of
 - A slot records whether its page is open: `SlotAlias` is 1 (watched: PAGE_NOACCESS or PAGE_READONLY) or 2 (open,
   PAGE_READWRITE, dirty). The VEH write path and the hook set 2; the write-back that re-arms a page to read-only sets
   1 again. An open page is skipped, so a second read into the same pages makes no VirtualProtect call.
-- Contiguous pages are opened with one VirtualProtect per run, not one per page.
+- Contiguous pages are opened with one VirtualProtect per run, not one per page. A run ends at a window boundary:
+  each window is its own VirtualAlloc2 allocation, and VirtualProtect on Windows accepts only a range inside one
+  allocation (ERROR_INVALID_ADDRESS, 487). Wine accepts a range across windows, so the title's 4,136-page read opened
+  there either way.
+- A slot is marked open before its run's VirtualProtect. When that call fails, every slot of the run goes back to
+  watched and a covered lazy page back to armed, so the next read into those pages opens them again instead of
+  skipping pages that are still PAGE_NOACCESS or PAGE_READONLY.
 - A lazy page that the read covers completely is not filled from its canonical page first, when the handle is
   synchronous (`NtQueryInformationFile` FileModeInformation, one call per such read). After ReadFile returns, the
   bytes the read did not write (a short read at end of file, or a failed read) are copied from the canonical page,
@@ -363,10 +369,19 @@ The hook logs `read file into mirror pages: calls, pages opened by this call` at
 Host evidence (`test/xmem_kit_test.c`, mirror block): a 128 KiB file is read with ReadFile into two untouched mirror
 pages, then flushed. Before the hook: `ReadFile into mirror pages -> 0 got=0 error=998` in mirror, eager and adaptive.
 With the hook: `-> 1 got=131072 error=0`, the bytes match the file and the canonical pages hold them after the flush.
-Checks: mirror 117, eager 117, adaptive 209, no alias 99, all passed. They include a read of three mirror pages from a
+Checks: mirror 139, eager 139, adaptive 231, no alias 99, all passed. They include a read of three mirror pages from a
 file two pages and 100 bytes long, whose unread rest must keep the canonical bytes (with the repair disabled this
 check fails: `FAIL mirror short read: the unread rest of the last page keeps the canonical bytes`), and the same read
 through an overlapped handle.
+
+Two scenarios swap the VirtualProtect import of xmem.dll for a rule. `mirror open refused` refuses every call longer
+than one page while a read lands 100 bytes into three mirror pages: that read fails with 998, the next read lands the
+file bytes and the first 100 bytes keep the canonical ones. With the slots left open after the failure the next read
+fails too: `FAIL mirror open refused: the next read opens the pages again and lands` (`-> 0 got=0 error=998`).
+`mirror window edge` reserves more than one window in the big root, maps two mirror pages across a window boundary
+and refuses a call whose first and last byte lie in different allocations, as Windows does: the read lands with no
+refusal. Without the cut at the boundary: `FAIL mirror window edge: every VirtualProtect stays in one allocation and
+the read lands` (`refused=1`, error 998).
 
 Cost (`XMEM_KIT_ARENA_MB=1024 XMEM_KIT_BENCH_READ_PAGES=1024 XMEM_KIT_ALIAS=mirror bash test.sh`, one 64 MiB ReadFile
 from a file in the page cache, three runs each, ms):
@@ -377,6 +392,9 @@ from a file in the page cache, three runs each, ms):
 | plain buffer, first touch | 27.8-29.9 | 28.2-30.4 |
 | mirror pages, untouched (lazy) | 39.1-41.5 | 29.1-31.1 |
 | mirror pages, already open | 7.4-9.0 | 8.4-9.2 |
+
+The cut at window boundaries costs nothing measurable on the same command: mirror untouched 29.2-31.2 ms before it
+(9b1b398) and 27.9-31.2 ms after, mirror open 6.3-7.1 ms before and 5.8-7.0 ms after.
 
 An untouched mirror read now costs what a first-touch read of a plain buffer costs (the kernel faults the pages in
 either way); the 64 KiB canonical copy per page is gone. An open mirror read costs what a plain read costs.

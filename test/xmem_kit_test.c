@@ -136,6 +136,64 @@ static BOOL one_region(PVOID base, SIZE_T size) {
   return a.State == MEM_COMMIT && a.Type == MEM_PRIVATE && a.Protect == PAGE_READWRITE && a.AllocationBase == base && a.RegionSize == size && b.AllocationBase != base;
 }
 
+typedef BOOL (WINAPI *FN_Protect)(LPVOID, SIZE_T, DWORD, PDWORD);
+static FN_Protect g_protect_real;
+static int g_protect_rule;
+static ULONG g_protect_refused;
+
+#define PROTECT_REFUSE_RUNS     1
+#define PROTECT_ONE_ALLOCATION  2
+
+static BOOL WINAPI protect_with_rule(LPVOID at, SIZE_T bytes, DWORD protection, PDWORD old) {
+  MEMORY_BASIC_INFORMATION a, b;
+  BOOL refuse = FALSE;
+  if (g_protect_rule == PROTECT_REFUSE_RUNS) refuse = bytes > PAGE;
+  if (g_protect_rule == PROTECT_ONE_ALLOCATION && bytes)
+    refuse = VirtualQuery(at, &a, sizeof a) && VirtualQuery((PUCHAR)at + bytes - 1, &b, sizeof b) && a.AllocationBase != b.AllocationBase;
+  if (refuse) {
+    g_protect_refused++;
+    SetLastError(ERROR_INVALID_ADDRESS);
+    return FALSE;
+  }
+  return g_protect_real(at, bytes, protection, old);
+}
+
+static void **import_slot(HMODULE m, const char *name) {
+  PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((PUCHAR)m + ((PIMAGE_DOS_HEADER)m)->e_lfanew);
+  PIMAGE_IMPORT_DESCRIPTOR desc = (PIMAGE_IMPORT_DESCRIPTOR)((PUCHAR)m + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+  for (; desc->Name; desc++) {
+    PIMAGE_THUNK_DATA names = (PIMAGE_THUNK_DATA)((PUCHAR)m + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+    PIMAGE_THUNK_DATA iat = (PIMAGE_THUNK_DATA)((PUCHAR)m + desc->FirstThunk);
+    for (; names->u1.AddressOfData; names++, iat++) {
+      if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+      if (strcmp((const char *)((PIMAGE_IMPORT_BY_NAME)((PUCHAR)m + names->u1.AddressOfData))->Name, name) == 0) return (void **)&iat->u1.Function;
+    }
+  }
+  return NULL;
+}
+
+static HANDLE temp_file_with(const UCHAR *bytes, DWORD size, char *name) {
+  char dir[MAX_PATH];
+  DWORD wrote = 0;
+  HANDLE fh;
+  GetTempPathA(sizeof dir, dir);
+  GetTempFileNameA(dir, "xmo", 0, name);
+  fh = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (fh != INVALID_HANDLE_VALUE && (!WriteFile(fh, bytes, size, &wrote, NULL) || wrote != size)) {
+    CloseHandle(fh);
+    DeleteFileA(name);
+    return INVALID_HANDLE_VALUE;
+  }
+  return fh;
+}
+
+static BOOL set_import(void **slot, void *to) {
+  DWORD old = 0;
+  if (!slot || !VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) return FALSE;
+  *slot = to;
+  return VirtualProtect(slot, sizeof *slot, old, &old);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strncmp(argv[1], "--budget-", 9) == 0) return budget_child(argv[1]);
   const char *dll = argc > 1 ? argv[1] : "xmem.dll";
@@ -278,6 +336,43 @@ int main(int argc, char **argv) {
       CloseHandle(ev);
       DeleteFileA(name);
     }
+    {
+      static UCHAR open_bytes[2 * 65536];
+      char name[MAX_PATH];
+      HANDLE fh;
+      DWORD got = 0, err = 0;
+      OVERLAPPED at;
+      BOOL ok;
+      int head_ok = 1;
+      void **protect = import_slot(m, "VirtualProtect");
+      for (k = 0; k < sizeof open_bytes; k++) open_bytes[k] = (UCHAR)(k * 3 + 1);
+      for (k = PAGE; k < 4 * PAGE; k++) res[k] = 0x6b;
+      fh = temp_file_with(open_bytes, sizeof open_bytes, name);
+      CHECK(fh != INVALID_HANDLE_VALUE, "mirror open refused: temp file written");
+      CHECK(protect != NULL, "mirror open refused: xmem.dll imports VirtualProtect");
+      g_protect_real = (FN_Protect)*protect;
+      CHECK(set_import(protect, (void *)protect_with_rule), "mirror open refused: VirtualProtect rule installed");
+      CHECK(mpp(res2 + PAGE, 3, pfn + 1) == res2 + PAGE, "mirror open refused: map three untouched mirror pages");
+      g_protect_rule = PROTECT_REFUSE_RUNS;
+      g_protect_refused = 0;
+      ZeroMemory(&at, sizeof at);
+      ok = ReadFile(fh, res2 + PAGE + 100, sizeof open_bytes, &got, &at);
+      err = ok ? 0 : GetLastError();
+      g_protect_rule = 0;
+      printf("     ReadFile with the run open refused -> %d error=%lu refused=%lu\n", ok, (unsigned long)err, (unsigned long)g_protect_refused);
+      CHECK(!ok && g_protect_refused >= 1, "mirror open refused: the refused run fails the read");
+      ZeroMemory(&at, sizeof at);
+      got = 0;
+      ok = ReadFile(fh, res2 + PAGE + 100, sizeof open_bytes, &got, &at);
+      err = ok ? 0 : GetLastError();
+      printf("     ReadFile after the refused run -> %d got=%lu error=%lu\n", ok, (unsigned long)got, (unsigned long)err);
+      for (k = 0; k < 100; k++) if (res2[PAGE + k] != 0x6b) head_ok = 0;
+      CHECK(ok && got == sizeof open_bytes && memcmp(res2 + PAGE + 100, open_bytes, sizeof open_bytes) == 0 && head_ok, "mirror open refused: the next read opens the pages again and lands");
+      CHECK(mpp(res2 + PAGE, 3, NULL) == res2 + PAGE, "mirror open refused: unmap");
+      CHECK(set_import(protect, (void *)g_protect_real), "mirror open refused: VirtualProtect rule removed");
+      CloseHandle(fh);
+      DeleteFileA(name);
+    }
     CHECK(mpp(res2, 1, NULL) == res2, "mirror: unmap the second VA");
   }
   { PVOID sva[1]; ULONG_PTR sp[1]; sva[0] = res + 5 * PAGE; sp[0] = 0;
@@ -288,6 +383,50 @@ int main(int argc, char **argv) {
   CHECK(mpp(res, 32, NULL) == res && mpp(res + 32 * PAGE, 32, NULL) == res + 32 * PAGE, "unmap all");
   CHECK(fpp(64, pfn), "free after unmap -> TRUE");
   CHECK(wcount() == 1 && wof((UINT64)(ULONG_PTR)res, &w), "window stays active (committed) after unmapping");
+  if (mirror_mode) {
+    static UCHAR open_bytes[2 * 65536];
+    char name[MAX_PATH];
+    HANDLE fh;
+    DWORD got = 0, err = 0;
+    OVERLAPPED at;
+    BOOL ok;
+    void **protect = import_slot(m, "VirtualProtect");
+    SIZE_T span = (SIZE_T)(4096ULL << 20) + 2 * PAGE;
+    ULONG_PTR ep[2], n2 = 2, k;
+    PUCHAR canon, big, edge;
+    WIN wb;
+    for (k = 0; k < sizeof open_bytes; k++) open_bytes[k] = (UCHAR)(k * 5 + 3);
+    fh = temp_file_with(open_bytes, sizeof open_bytes, name);
+    CHECK(fh != INVALID_HANDLE_VALUE, "mirror window edge: temp file written");
+    CHECK(app(0, &n2, ep) && n2 == 2, "mirror window edge: allocate two pages");
+    canon = (PUCHAR)va(NULL, 2 * PAGE, 0x42000, XMEM_32BIT, 0x1);
+    CHECK(canon && va(canon, 2 * PAGE, 0x20406000, 0x24, 0x4) == canon && mpp(canon, 2, ep) == canon, "mirror window edge: map the canonical pages");
+    memset(canon, 0x6b, (size_t)(2 * PAGE));
+    CHECK(protect != NULL, "mirror window edge: xmem.dll imports VirtualProtect");
+    g_protect_real = (FN_Protect)*protect;
+    CHECK(set_import(protect, (void *)protect_with_rule), "mirror window edge: VirtualProtect rule installed");
+    big = (PUCHAR)va(NULL, span, 0x42000, 0, 0x1);
+    CHECK(big && va(big, span, 0x20406000, 0x20, 0x4) == big, "mirror window edge: reservation larger than one window");
+    CHECK(mpp(big, 1, ep) == big && wof((UINT64)(ULONG_PTR)big, &wb), "mirror window edge: the first window resolves");
+    CHECK(mpp(big, 1, NULL) == big, "mirror window edge: unmap the probe page");
+    edge = (PUCHAR)(ULONG_PTR)(wb.Base + wb.Size);
+    CHECK(edge - PAGE >= big && edge + PAGE <= big + span, "mirror window edge: a window boundary lies inside the reservation");
+    CHECK(mpp(edge - PAGE, 2, ep) == edge - PAGE, "mirror window edge: map two untouched mirror pages across the boundary");
+    g_protect_rule = PROTECT_ONE_ALLOCATION;
+    g_protect_refused = 0;
+    ZeroMemory(&at, sizeof at);
+    got = 0;
+    ok = ReadFile(fh, edge - PAGE, sizeof open_bytes, &got, &at);
+    err = ok ? 0 : GetLastError();
+    g_protect_rule = 0;
+    printf("     ReadFile across a window boundary -> %d got=%lu error=%lu refused=%lu\n", ok, (unsigned long)got, (unsigned long)err, (unsigned long)g_protect_refused);
+    CHECK(ok && got == sizeof open_bytes && memcmp(edge - PAGE, open_bytes, sizeof open_bytes) == 0 && g_protect_refused == 0, "mirror window edge: every VirtualProtect stays in one allocation and the read lands");
+    CHECK(mpp(edge - PAGE, 2, NULL) == edge - PAGE, "mirror window edge: unmap");
+    CHECK(set_import(protect, (void *)g_protect_real), "mirror window edge: VirtualProtect rule removed");
+    CHECK(mpp(canon, 2, NULL) == canon && fpp(2, ep), "mirror window edge: unmap and free the canonical pages");
+    CloseHandle(fh);
+    DeleteFileA(name);
+  }
   {
     FN_AllocDefault kad = (FN_AllocDefault)(void (*)(void))GetProcAddress(m, "XMemAllocDefault");
     FN_FreeDefault kfd = (FN_FreeDefault)(void (*)(void))GetProcAddress(m, "XMemFreeDefault");
