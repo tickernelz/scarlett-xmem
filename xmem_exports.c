@@ -160,7 +160,7 @@ __declspec(dllexport) BOOL WINAPI XMemGetWorkingSetStatistics(DWORD working_set_
   return TRUE;
 }
 
-SIZE_T kit_xalloc_alignment(ULONGLONG attributes) {
+static SIZE_T kit_xalloc_alignment(ULONGLONG attributes) {
   ULONGLONG field = (attributes >> XALLOC_ALIGNMENT_SHIFT) & 0x1F;
   return field == 0 ? 1 : (SIZE_T)1 << field;
 }
@@ -215,7 +215,7 @@ __declspec(dllexport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes) 
   else XMemFreeDefault(address, attributes);
 }
 
-BOOL kit_initialize(void) {
+static BOOL kit_initialize(void) {
   if (g_state == KIT_STATE_READY) return TRUE;
   if (g_state == KIT_STATE_FAILED) {
     SetLastError(ERROR_NOT_SUPPORTED);
@@ -272,7 +272,7 @@ BOOL kit_ready(void) {
   return kit_initialize();
 }
 
-VOID kit_shutdown(void) {
+static VOID kit_shutdown(void) {
   KIT_ROOT *r;
   ULONG i;
   ULONG_PTR p;

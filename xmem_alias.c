@@ -1,6 +1,6 @@
 #include "xmem_internal.h"
 
-KIT_ALIAS_WINDOW *kit_alias_window(KIT_ROOT *r, ULONG_PTR window) {
+static KIT_ALIAS_WINDOW *kit_alias_window(KIT_ROOT *r, ULONG_PTR window) {
   if (!r->AliasWindow || window >= r->WindowCount) return NULL;
   return &r->AliasWindow[window];
 }
@@ -13,7 +13,7 @@ BOOL kit_alias_slot_lazy(KIT_ROOT *r, ULONG_PTR window) {
   return !aw || aw->Mode == KIT_ALIAS_MODE_LAZY;
 }
 
-VOID kit_alias_evaluate_window(KIT_ROOT *r, ULONG_PTR window) {
+static VOID kit_alias_evaluate_window(KIT_ROOT *r, ULONG_PTR window) {
   KIT_ALIAS_WINDOW *aw = kit_alias_window(r, window);
   UINT32 permille;
   if (!aw) return;
@@ -105,7 +105,7 @@ BOOL kit_alias_fill(PUCHAR page, KIT_ROOT *owner, ULONG_PTR i) {
   return TRUE;
 }
 
-BOOL kit_alias_lazy_fill(KIT_ROOT *r, ULONG_PTR slot) {
+static BOOL kit_alias_lazy_fill(KIT_ROOT *r, ULONG_PTR slot) {
   PUCHAR va = r->Base + (slot << KIT_PAGE_SHIFT);
   KIT_ROOT *owner = kit_root_of_pfn(r->SlotPfn[slot]);
   ULONG_PTR i = kit_pfn_index(r->SlotPfn[slot]);

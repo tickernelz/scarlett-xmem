@@ -10,11 +10,11 @@ ULONG_PTR kit_pfn_index(ULONG_PTR pfn) {
   return r ? pfn - r->PfnBase - 1 : 0;
 }
 
-BOOL kit_arena_ready(void) {
+static BOOL kit_arena_ready(void) {
   return g_root_count != 0;
 }
 
-BOOL kit_take_from_span(KIT_SPAN *s, ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out) {
+static BOOL kit_take_from_span(KIT_SPAN *s, ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out) {
   KIT_ROOT *r = kit_root_of_addr(s->Base);
   ULONG_PTR base = kit_slot_of(r, s->Base);
   ULONG_PTR start, k, run;
@@ -32,7 +32,7 @@ BOOL kit_take_from_span(KIT_SPAN *s, ULONG_PTR count, ULONG_PTR align, ULONG_PTR
   return FALSE;
 }
 
-BOOL kit_take_reserved(ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out, KIT_ROOT *hint) {
+static BOOL kit_take_reserved(ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out, KIT_ROOT *hint) {
   ULONG i, pass;
   for (pass = 0; pass < 2; pass++) {
     for (i = 0; i < g_span_count; i++) {
@@ -45,7 +45,7 @@ BOOL kit_take_reserved(ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out, KIT_ROO
   return FALSE;
 }
 
-BOOL kit_take_free_in(KIT_ROOT *r, ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out) {
+static BOOL kit_take_free_in(KIT_ROOT *r, ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out) {
   ULONG_PTR k, slot;
   for (slot = 0; slot + count <= r->Pages; slot += align) {
     for (k = 0; k < count; k++) if (r->Occupied[slot + k] || r->SlotState[slot + k] != KIT_SLOT_FREE) break;
@@ -59,7 +59,7 @@ BOOL kit_take_free_in(KIT_ROOT *r, ULONG_PTR count, ULONG_PTR align, ULONG_PTR *
   return FALSE;
 }
 
-BOOL kit_take_free(ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out, KIT_ROOT *hint) {
+static BOOL kit_take_free(ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out, KIT_ROOT *hint) {
   ULONG i;
   if (hint && kit_take_free_in(hint, count, align, out)) return TRUE;
   for (i = 0; i < g_root_count; i++) {
@@ -122,7 +122,7 @@ __declspec(dllexport) BOOL WINAPI XMemAllocatePhysicalPages(ULONGLONG xmem_flags
   return TRUE;
 }
 
-BOOL kit_map_one(PUCHAR page, ULONG_PTR pfn) {
+static BOOL kit_map_one(PUCHAR page, ULONG_PTR pfn) {
   KIT_ROOT *r = kit_root_of_addr(page);
   ULONG_PTR slot = kit_slot_of(r, page);
   KIT_ROOT *owner = kit_root_of_pfn(pfn);
@@ -182,7 +182,7 @@ BOOL kit_map_one(PUCHAR page, ULONG_PTR pfn) {
   return TRUE;
 }
 
-BOOL kit_unmap_page(PUCHAR page) {
+static BOOL kit_unmap_page(PUCHAR page) {
   KIT_ROOT *r = kit_root_of_addr(page);
   if (!r) return FALSE;
   return kit_unmap_slot(r, kit_slot_of(r, page));
@@ -224,13 +224,13 @@ __declspec(dllexport) BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR number_of_page
   return TRUE;
 }
 
-BOOL kit_inside_span(const KIT_SPAN *span, PUCHAR page, ULONG_PTR count) {
+static BOOL kit_inside_span(const KIT_SPAN *span, PUCHAR page, ULONG_PTR count) {
   if ((ULONG_PTR)page & ((SIZE_T)KIT_PAGE - 1)) return FALSE;
   if (page < span->Base || page >= span->Base + span->Size) return FALSE;
   return (SIZE_T)count <= (span->Size - (SIZE_T)(page - span->Base)) >> KIT_PAGE_SHIFT;
 }
 
-BOOL kit_store_page_outside(PUCHAR page, BOOL release_va) {
+static BOOL kit_store_page_outside(PUCHAR page, BOOL release_va) {
   ULONG i;
   for (i = 0; i < g_root_count; i++) {
     KIT_ROOT *owner = &g_root[i];
@@ -258,11 +258,11 @@ BOOL kit_store_page_outside(PUCHAR page, BOOL release_va) {
   return TRUE;
 }
 
-BOOL kit_unmap_page_outside(PUCHAR page) {
+static BOOL kit_unmap_page_outside(PUCHAR page) {
   return kit_store_page_outside(page, TRUE);
 }
 
-VOID kit_fill_outside(PUCHAR page, ULONG_PTR pfn) {
+static VOID kit_fill_outside(PUCHAR page, ULONG_PTR pfn) {
   KIT_ROOT *owner = kit_root_of_pfn(pfn);
   ULONG_PTR i = kit_pfn_index(pfn);
   if (owner->Store[i]) { memcpy(page, owner->Store[i], (SIZE_T)KIT_PAGE); kit_count_copy(); }
@@ -273,12 +273,12 @@ VOID kit_fill_outside(PUCHAR page, ULONG_PTR pfn) {
   g_stats.Maps++;
 }
 
-BOOL kit_page_mapped_anywhere(ULONG_PTR pfn) {
+static BOOL kit_page_mapped_anywhere(ULONG_PTR pfn) {
   KIT_ROOT *owner = kit_root_of_pfn(pfn);
   return owner && owner->MapCount[kit_pfn_index(pfn)];
 }
 
-ULONG_PTR kit_window_of_addr_value(ULONG_PTR at, ULONG_PTR *root_out) {
+static ULONG_PTR kit_window_of_addr_value(ULONG_PTR at, ULONG_PTR *root_out) {
   ULONG i;
   for (i = 0; i < g_root_count; i++) {
     KIT_ROOT *r = &g_root[i];
@@ -291,7 +291,7 @@ ULONG_PTR kit_window_of_addr_value(ULONG_PTR at, ULONG_PTR *root_out) {
   return ~(ULONG_PTR)0;
 }
 
-VOID kit_note_aliases(const char *what, ULONG_PTR n, PULONG_PTR page_array, PUCHAR va) {
+static VOID kit_note_aliases(const char *what, ULONG_PTR n, PULONG_PTR page_array, PUCHAR va) {
   ULONG_PTR i, aliased = 0, first = 0, home = 0, home_root = 0, va_root = 0, home_win = 0, va_win = 0, first_at = 0;
   if (!page_array) return;
   for (i = 0; i < n; i++) {
@@ -318,7 +318,7 @@ VOID kit_note_aliases(const char *what, ULONG_PTR n, PULONG_PTR page_array, PUCH
   kit_note("alias requested window", va_win, first_at);
 }
 
-BOOL kit_commit_run_in_placeholder(KIT_SPAN *span, PUCHAR at, SIZE_T bytes) {
+static BOOL kit_commit_run_in_placeholder(KIT_SPAN *span, PUCHAR at, SIZE_T bytes) {
   PUCHAR base = span->Base;
   SIZE_T head = (SIZE_T)(at - base), total = span->Size;
   if (head + bytes > total) return FALSE;
@@ -347,9 +347,9 @@ BOOL kit_commit_run_in_placeholder(KIT_SPAN *span, PUCHAR at, SIZE_T bytes) {
   return TRUE;
 }
 
-VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn);
+static VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn);
 
-BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PULONG_PTR page_array) {
+static BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PULONG_PTR page_array) {
   ULONG_PTR i;
   if (!page_array) {
     for (i = 0; i < count; i++) {
@@ -400,7 +400,7 @@ BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PULONG_PT
   return TRUE;
 }
 
-VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn) {
+static VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn) {
   KIT_ROOT *owner = kit_root_of_pfn(pfn);
   ULONG_PTR i = kit_pfn_index(pfn);
   owner->Home[i] = (ULONG_PTR)page;
@@ -408,7 +408,7 @@ VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn) {
   g_stats.Maps++;
 }
 
-BOOL kit_map_one_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR pfn) {
+static BOOL kit_map_one_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR pfn) {
   return kit_map_run_outside(span, page, 1, &pfn);
 }
 

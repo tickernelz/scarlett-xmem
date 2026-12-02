@@ -1,6 +1,6 @@
 #include "xmem_internal.h"
 
-VOID kit_fill_window(KIT_ROOT *r, ULONG_PTR window, KIT_WINDOW *out) {
+static VOID kit_fill_window(KIT_ROOT *r, ULONG_PTR window, KIT_WINDOW *out) {
   SIZE_T bytes = r->WindowBytes;
   if (window + 1 == r->WindowCount) bytes = r->Size - (SIZE_T)window * r->WindowBytes;
   if (bytes > KIT_WINDOW_LIMIT) bytes = (SIZE_T)KIT_WINDOW_LIMIT & ~((SIZE_T)KIT_PAGE - 1);
@@ -18,15 +18,15 @@ VOID kit_fill_window(KIT_ROOT *r, ULONG_PTR window, KIT_WINDOW *out) {
 KIT_ADOPTED *g_adopted;
 ULONG g_adopted_cap;
 ULONG g_adopted_live;
-UINT32 g_adopted_regions;
-UINT32 g_adopted_windows;
-UINT32 g_adopted_released;
-UINT32 g_adopted_peak;
-KIT_WINDOW_RELEASED g_adopted_watch;
-KIT_VIRTUAL_FREE g_virtual_free;
-volatile LONG g_virtual_free_state;
+static UINT32 g_adopted_regions;
+static UINT32 g_adopted_windows;
+static UINT32 g_adopted_released;
+static UINT32 g_adopted_peak;
+static KIT_WINDOW_RELEASED g_adopted_watch;
+static KIT_VIRTUAL_FREE g_virtual_free;
+static volatile LONG g_virtual_free_state;
 
-ULONG kit_adopted_limit(VOID) {
+static ULONG kit_adopted_limit(VOID) {
   char text[16];
   DWORD n = GetEnvironmentVariableA(KIT_ADOPTED_ENV, text, sizeof text);
   if (n > 0 && n < sizeof text) {
@@ -37,19 +37,19 @@ ULONG kit_adopted_limit(VOID) {
   return KIT_ADOPTED_LIMIT;
 }
 
-VOID kit_note_adopted(const char *tag, UINT64 base, UINT64 size, UINT32 index) {
+static VOID kit_note_adopted(const char *tag, UINT64 base, UINT64 size, UINT32 index) {
   char line[160];
   int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] window %s base=%llx size=%llx index=%u", tag, (unsigned long long)base, (unsigned long long)size, index);
   if (n > 0) OutputDebugStringA(line);
 }
 
-VOID kit_note_adopt_slots(const char *tag, UINT64 slots, UINT64 live) {
+static VOID kit_note_adopt_slots(const char *tag, UINT64 slots, UINT64 live) {
   char line[160];
   int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] window %s slots=%llu live=%llu", tag, (unsigned long long)slots, (unsigned long long)live);
   if (n > 0) OutputDebugStringA(line);
 }
 
-VOID kit_note_adopt_stats(const char *tag) {
+static VOID kit_note_adopt_stats(const char *tag) {
   char line[224];
   int n = _snprintf_s(line, sizeof(line), _TRUNCATE,
     "[xmem_kit] adopt stats %s live=%u regions=%u windows=%u released=%u peak=%u cap=%u limit=%u",
@@ -58,7 +58,7 @@ VOID kit_note_adopt_stats(const char *tag) {
   if (n > 0) OutputDebugStringA(line);
 }
 
-ULONG kit_adopted_reap_locked(KIT_ADOPT_FREED *out, ULONG max) {
+static ULONG kit_adopted_reap_locked(KIT_ADOPT_FREED *out, ULONG max) {
   ULONG i, n = 0;
   for (i = 0; i < g_adopted_cap; i++) {
     MEMORY_BASIC_INFORMATION mbi;
@@ -81,7 +81,7 @@ ULONG kit_adopted_reap_locked(KIT_ADOPT_FREED *out, ULONG max) {
   return n;
 }
 
-ULONG kit_adopted_release_locked(UINT64 base, UINT64 size, KIT_ADOPT_FREED *out, ULONG max) {
+static ULONG kit_adopted_release_locked(UINT64 base, UINT64 size, KIT_ADOPT_FREED *out, ULONG max) {
   ULONG i, n = 0;
   for (i = 0; i < g_adopted_cap; i++) {
     KIT_ADOPTED *a = &g_adopted[i];
@@ -104,14 +104,14 @@ ULONG kit_adopted_release_locked(UINT64 base, UINT64 size, KIT_ADOPT_FREED *out,
   return n;
 }
 
-VOID kit_adopted_notify(const KIT_ADOPT_FREED *freed, ULONG n) {
+static VOID kit_adopted_notify(const KIT_ADOPT_FREED *freed, ULONG n) {
   KIT_WINDOW_RELEASED cb = g_adopted_watch;
   ULONG i;
   if (!cb) return;
   for (i = 0; i < n; i++) cb(freed[i].Base, freed[i].Size);
 }
 
-BOOL kit_adopted_reserve_locked(ULONG need) {
+static BOOL kit_adopted_reserve_locked(ULONG need) {
   ULONG limit = kit_adopted_limit();
   ULONG next;
   KIT_ADOPTED *fresh;
@@ -236,7 +236,7 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt_stats(UINT32 *live, UINT
   return TRUE;
 }
 
-VOID kit_fill_adopted(ULONG slot, KIT_WINDOW *out) {
+static VOID kit_fill_adopted(ULONG slot, KIT_WINDOW *out) {
   out->Base = g_adopted[slot].Base;
   out->Size = g_adopted[slot].Size;
   out->Index = KIT_ROOTS + (UINT32)slot;
@@ -332,7 +332,7 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW 
   return TRUE;
 }
 
-VOID kit_adopted_release_now(UINT64 base, UINT64 size) {
+static VOID kit_adopted_release_now(UINT64 base, UINT64 size) {
   KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
   ULONG n;
   if (!g_adopted || !g_adopted_cap) return;
@@ -342,7 +342,7 @@ VOID kit_adopted_release_now(UINT64 base, UINT64 size) {
   kit_adopted_notify(freed, n);
 }
 
-BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type) {
+static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type) {
   BOOL ok;
   if (!g_virtual_free) {
     SetLastError(ERROR_INVALID_FUNCTION);
