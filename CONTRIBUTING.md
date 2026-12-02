@@ -13,7 +13,7 @@ bash build.sh
 bash test.sh
 ```
 
-Two builds in a row must give the same sha256, and the test must end with `RESULT: ALL PASSED`. Every mode and check count is in [docs/build-and-test.md](docs/build-and-test.md).
+A repository that builds DLLs must produce the same sha256 twice. Every command must pass, and the README lists the expected numbers.
 
 ## Checks every change must pass
 
