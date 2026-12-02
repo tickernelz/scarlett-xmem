@@ -216,8 +216,6 @@ extern KIT_WINDOW_RELEASED g_adopted_watch;
 extern KIT_VIRTUAL_FREE g_virtual_free;
 extern volatile LONG g_virtual_free_state;
 
-#endif
-
 VOID kit_count_copy(VOID);
 VOID kit_note_alias_summary(const char *tag);
 VOID kit_report_failure(const char *what, DWORD error);
@@ -331,3 +329,5 @@ BOOL kit_initialize(void);
 BOOL kit_ready(void);
 VOID kit_shutdown(void);
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved);
+
+#endif
