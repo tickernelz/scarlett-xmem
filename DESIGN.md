@@ -1,6 +1,6 @@
-# DESIGN: anonymous xmem arena + heap windows (ZHA-8429, M1b-A)
+# DESIGN: anonymous xmem arena + heap windows (M1b-A)
 
-Status: final design as implemented in xmem_kit.c, with a measured proof per step. The M9 numbers are this box's measurements and were not re-measured. The decision history is kept with the run log; this document keeps only the decisions still in force and their evidence.
+Status: final design as implemented in the sources listed in section 16, with a measured proof per step. The M9 numbers are this box's measurements and were not re-measured. The decision history is kept with the run log; this document keeps only the decisions still in force and their evidence.
 
 ## 1. Facts that decide the design
 
@@ -13,7 +13,7 @@ Status: final design as implemented in xmem_kit.c, with a measured proof per ste
 | F5 | vkd3d-proton `OpenExistingHeapFromAddress(addr)`: `addr` must == AllocationBase, fully MEM_COMMIT, one protection region; heap size = **RegionSize**. | vkd3d-proton cae8353ed libs/vkd3d/device.c:7598-7621 |
 | F6 | A host-pointer import = one VkBuffer of the heap size + `vkAllocateMemory(pHostPointer = addr, HOST_ALLOCATION_BIT_EXT)`. On failure it **falls back silently** to another host-visible allocation ("Generally the app will access the memory through the main host pointer, so it's fine"). That is "Substituted". | libs/vkd3d/memory.c:1226-1250, 1599-1603 |
 | F7 | RADV 26.2.7: `pHostPointer` -> `ac_drm_create_bo_from_user_mem(pointer, size)` (amdgpu userptr: the physical pages behind that virtual address are pinned, then mapped into the GTT). The GPU reads the **physical pages of the address that was opened**. | Mesa 26.2.7 src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c:806-840 |
-| F8 | The M1 arena = 16 GiB. Heap = RegionSize = 16 GiB > RADV's maxBufferSize (4294967292). **A 16 GiB arena can never be imported, whatever its backing.** | R2/ZHA-8416; F5, F6 |
+| F8 | The M1 arena = 16 GiB. Heap = RegionSize = 16 GiB > RADV's maxBufferSize (4294967292). **A 16 GiB arena can never be imported, whatever its backing.** | R2 arena-probe review; F5, F6 |
 | F9 | Cost of opening anonymous memory: 1 GiB 132-135 ms, 4 GiB 1148-6764 ms (page pinning). A 1 GiB section 13-369 ms (failed import -> not pinned). | M9 Q4 |
 | F10 | No Win32 API maps one anonymous page at two VAs (VirtualAlloc2/MapViewOfFile3 always need a section). TuxBox uses VEH + lazy promotion to a section and tells the GPU side (`notify_backing_invalidated`) that the backing changed. | M9 README; TuxBox f7afdd1 private_views.rs:1-2, backing.rs:170 |
 | F11 | `dmesg` access is refused (kernel.dmesg_restrict=1): the kernel-side cause of the section refusal **cannot be proven** from this box; the kernel-level cause stays INFERENCE. | `sysctl kernel.dmesg_restrict` |
@@ -52,7 +52,7 @@ Consequences of F4+F5+F7 (they changed the design away from M1):
 5. arena_base/size = the low reservation (the address range), not a window.
 6. d3d12_xs contract: xmem_kit_window_of(address) -> {Base, Size}; heap = OpenExistingHeapFromAddress(Base);
    resource offset = address - Base. The GPU shim canary on window 0x7fff0000/2046 MiB = gpu_alias=0 in M0,
-   while the arena probe on the same heap = Aliased 9/9 -> analysed in ZHA-8421.
+   while the arena probe on the same heap = Aliased 9/9 -> analysed in the arena-probe review (R2).
 
 ## 8. Reproduction
 
@@ -61,7 +61,7 @@ Consequences of F4+F5+F7 (they changed the design away from M1):
     heavy --kind build --label zha<N>-xmem-build -- bash -c "bash build.sh && bash build.sh"
     WINEPREFIX=<prefix> WINEDEBUG=-all wine test/xmem_kit_test.exe   (85 checks, RESULT: ALL PASSED)
 
-## 9. Multi-VA aliasing and the low-4 GiB layout (ZHA-8488, run 20261201-105243)
+## 9. Multi-VA aliasing and the low-4 GiB layout (run 20261201-105243)
 
 The GDK contract allows aliasing: XMemMapPhysicalPages "may be used to map the same physical pages multiple times in
 the virtual address space" (evidence/gdk-docs/xmem/xmemmapphysicalpages.md:40). The game exercises it at the gate
@@ -96,7 +96,7 @@ carrying 0x0007 (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT), VK_EXT_external_memor
 backing moves to that type with a 64 KiB page table, 13 GB VRAM cap and GTT spill. The mirror above stays the
 interim path until that lands.
 
-## 11. Lazy per-page mirror fill (ZHA-8566, 2026-12-01)
+## 11. Lazy per-page mirror fill (2026-12-01)
 
 The mirror of section 9 copied every mirrored page at map time: the game's scatter maps 6720 pages, so each map copied
 6720 x 64 KiB = 440,401,920 B before the game touched a single byte, measured 40 pages touched (notes §17). That is
@@ -140,12 +140,12 @@ the new read-after-lazy-fill byte comparison and the 40-page flush check. Two bu
 
 Reproduction:
 
-    heavy --kind build --label zha8566-xmem -- bash -c "bash build.sh && bash build.sh"
+    heavy --kind build --label xmem-build -- bash -c "bash build.sh && bash build.sh"
     XMEM_KIT_ARENA_MB=1536 WINEPREFIX=<prefix> WINEDEBUG=-all wine test/xmem_kit_test.exe
     XMEM_KIT_ALIAS=mirror XMEM_KIT_ARENA_MB=1536 XMEM_KIT_BENCH_PAGES=6720 WINEPREFIX=<prefix> WINEDEBUG=-all wine test/xmem_kit_test.exe
     XMEM_KIT_ALIAS=eager  XMEM_KIT_ARENA_MB=1536 XMEM_KIT_BENCH_PAGES=6720 WINEPREFIX=<prefix> WINEDEBUG=-all wine test/xmem_kit_test.exe
 
-## 10. Arena backing v2: D9 measured, premise replaced (ZHA-8507, 2026-12-01)
+## 10. Arena backing v2: D9 measured, premise replaced (2026-12-01)
 
 Measured with the M9 vkhost probe (native Vulkan, RADV 26.2.7, RX 6800 XT), three runs,
 its H-p{1,2,3} logs, kept with the review record. The probe calls Vulkan directly, not through vkd3d-proton; it answers what
@@ -198,11 +198,11 @@ CPU-addressed by contract and its pages must accept CPU writes at RAM speed.
 
 Reproduction:
 
-    heavy --kind replay --label zha8507-vkhost -- bash run.sh H
+    heavy --kind replay --label vkhost -- bash run.sh H
 
-## 12. Adaptive lazy/eager per window (ZHA-8591, 2026-12-01)
+## 12. Adaptive lazy/eager per window (2026-12-01)
 
-Section 11 left the fill choice to the process env. The game's own numbers (ZHA-8588) show one window can be both:
+Section 11 left the fill choice to the process env. The game's own numbers from the arena-probe runs show one window can be both:
 102,912 mapped pages against 6,720 mirrored, 40 filled. A window that is remapped every frame with a high fill ratio
 pays lazy's 28.75 us/page fault on every touch, a window that is touched 40 times in 6,720 pages pays eager's
 440,401,920 B for nothing. This section makes the choice per window, from measurement of that same window.
@@ -259,11 +259,11 @@ Adaptive runs 134 checks: 58 shared + the three scenarios plus the slot and cano
 
 Reproduction:
 
-    heavy --kind build --label zha8591-xmem-build -- bash -c "bash build.sh && bash build.sh"
+    heavy --kind build --label xmem-build -- bash -c "bash build.sh && bash build.sh"
     XMEM_KIT_ALIAS=adaptive XMEM_KIT_BENCH_PAGES=6720 WINEPREFIX=<prefix> WINEDEBUG=-all wine test/xmem_kit_test.exe
     XMEM_KIT_ALIAS=adaptive XMEM_KIT_BENCH_PAGES=6720 WINEPREFIX=<prefix> WINEDEBUG=+debugstr wine test/xmem_kit_test.exe 2>&1 | grep "alias window"
 
-## 13. Budget guard (ZHA-8599, 2026-12-01)
+## 13. Budget guard (2026-12-01)
 
 The guard lives in xmem.dll (`xmem_kit_budget_interval`) because the env knob is an xmem one and d3d12_xs already reads
 xmem stats through GetProcAddress. Call site: `sk_memstats_maybe_emit` in kit/graphics/xbox_side/xbox_device.cpp passes
@@ -282,7 +282,7 @@ same test exe against the same DLL. Violating child (2 MiB/frame, limit 1 MiB, N
 line. Under-budget child (256 KiB/frame): exit 0, no line. Alternating child (2 MiB then 256 KiB, four times): exit 0,
 no line, which proves the streak resets. Default suite 49/49, XMEM_KIT_ALIAS=mirror 53/53; two builds byte-identical.
 
-## 15. Adopt table sizing and release (ZHA-8631, 2026-12-01)
+## 15. Adopt table sizing and release (2026-12-01)
 
 Sizing comes from measurement. Command: parse the 8 newest `overlay/m0/logs/run-*.log` for `[xmem_kit] t0 base=.. -> base` and
 `[xmem_kit] window adopt*`. Numbers: every run asks for 6-7 distinct `XMemVirtualAlloc` regions outside the arena (committed and
@@ -308,3 +308,26 @@ Host evidence (`test/xmem_kit_test.c`, wine, `XMEM_KIT_ARENA_MB=64`): 85 checks 
 8 -> 16, and the negative control (`XMEM_KIT_ADOPT_CAP=1`: the second live adopt returns FALSE and logs `window adopt refused (table
 full)`, then the first free lets it through). Game logs so far cannot supply the release count: before this change nothing observed a
 free, so the first run prints `virtual free hook patched=` and any `window released` line.
+
+## 16. Source layout and the file-size budget (2026-12-02)
+
+xmem.dll is built from one file per responsibility. No file owns behaviour that another file owns.
+
+| file | lines | owns |
+| --- | --- | --- |
+| xmem_internal.h | 333 | shared constants, types, global state, prototypes |
+| xmem_arena.c | 659 | global state, debug lines, budget config, arena reservations, spans, window activation, placeholder replace, XMemVirtualAlloc |
+| xmem_pages.c | 488 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter |
+| xmem_alias.c | 194 | lazy and eager mirror, write watch, VEH, alias flush bookkeeping |
+| xmem_adopt.c | 396 | adopted game reservations, VirtualFree hook, window accessors and their exports |
+| xmem_exports.c | 319 | stats, transfer and tools stubs, XMemAlloc and XMemFree, XAlloc alignment, DllMain |
+
+The split is a move: every function body is the pre-split body line for line. Only linkage changed (a helper that crosses a
+file boundary is no longer static) and the adopt types moved to the header. Evidence: the concatenation of the five files
+equals the old xmem_kit.c body apart from those declarations, the export name table and ordinals are unchanged, and the CPU
+test passes with the same check count (85 default, 89 mirror and eager, 181 adaptive; 105 with the 6,720-page bench).
+
+File-size budget: `tools/check-file-size.sh` fails a tracked file above 2000 lines unless it is listed in `.filesize-allow`,
+and warns above the 1000-line target. CI runs it plus a negative control: 2100 lines fails, 1100 lines warns, and an
+allow-listed 2100-line file passes.
+

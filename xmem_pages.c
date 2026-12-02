@@ -1,0 +1,488 @@
+#include "xmem_internal.h"
+
+BOOL kit_pfn_valid(ULONG_PTR pfn) {
+  KIT_ROOT *r = kit_root_of_pfn(pfn);
+  return r && kit_pfn_index(pfn) < r->Pages && r->Occupied[kit_pfn_index(pfn)] != 0;
+}
+
+ULONG_PTR kit_pfn_index(ULONG_PTR pfn) {
+  KIT_ROOT *r = kit_root_of_pfn(pfn);
+  return r ? pfn - r->PfnBase - 1 : 0;
+}
+
+static BOOL kit_arena_ready(void) {
+  return g_root_count != 0;
+}
+
+static BOOL kit_take_from_span(KIT_SPAN *s, ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out) {
+  KIT_ROOT *r = kit_root_of_addr(s->Base);
+  ULONG_PTR base = kit_slot_of(r, s->Base);
+  ULONG_PTR start, k, run;
+  for (start = 0; start + count <= (s->Size >> KIT_PAGE_SHIFT); start++) {
+    if (align > 1 && ((base + start) % align) != 0) continue;
+    run = 0;
+    while (run < count && r->SlotState[base + start + run] == KIT_SLOT_RESERVED && !r->Occupied[base + start + run]) run++;
+    if (run < count) continue;
+    for (k = 0; k < count; k++) {
+      r->Occupied[base + start + k] = 1;
+      out[k] = r->PfnBase + base + start + k + 1;
+    }
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOL kit_take_reserved(ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out, KIT_ROOT *hint) {
+  ULONG i, pass;
+  for (pass = 0; pass < 2; pass++) {
+    for (i = 0; i < g_span_count; i++) {
+      KIT_SPAN *s = &g_spans[i];
+      if (!s->InArena || !s->Placeholder) continue;
+      if ((pass == 0) != (hint != NULL && kit_root_of_addr(s->Base) == hint)) continue;
+      if (kit_take_from_span(s, count, align, out)) return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static BOOL kit_take_free_in(KIT_ROOT *r, ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out) {
+  ULONG_PTR k, slot;
+  for (slot = 0; slot + count <= r->Pages; slot += align) {
+    for (k = 0; k < count; k++) if (r->Occupied[slot + k] || r->SlotState[slot + k] != KIT_SLOT_FREE) break;
+      if (k < count) continue;
+      for (k = 0; k < count; k++) {
+        r->Occupied[slot + k] = 1;
+        out[k] = r->PfnBase + slot + k + 1;
+      }
+      return TRUE;
+    }
+  return FALSE;
+}
+
+static BOOL kit_take_free(ULONG_PTR count, ULONG_PTR align, ULONG_PTR *out, KIT_ROOT *hint) {
+  ULONG i;
+  if (hint && kit_take_free_in(hint, count, align, out)) return TRUE;
+  for (i = 0; i < g_root_count; i++) {
+    if (&g_root[i] == hint) continue;
+    if (kit_take_free_in(&g_root[i], count, align, out)) return TRUE;
+  }
+  return FALSE;
+}
+
+__declspec(dllexport) BOOL WINAPI XMemAllocatePhysicalPages(ULONGLONG xmem_flags, PULONG_PTR number_of_pages, PULONG_PTR page_array) {
+  ULONG_PTR want, i;
+  BOOL clusters = (xmem_flags & 0x20000000ULL) != 0;
+  ULONG_PTR step = clusters ? KIT_CLUSTER_PAGES : 1;
+  if (!kit_ready() || !number_of_pages || !page_array || !kit_arena_ready()) {
+    kit_report_failure("XMemAllocatePhysicalPages: bad arguments or arena unavailable", ERROR_NOT_SUPPORTED);
+    SetLastError(number_of_pages && page_array ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  want = number_of_pages[0];
+  number_of_pages[0] = 0;
+  if (want == 0) return TRUE;
+  if (clusters && (want % KIT_CLUSTER_PAGES) != 0) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  EnterCriticalSection(&g_lock);
+  {
+    KIT_ROOT *hint = NULL;
+    if (kit_take_reserved(want, step, &page_array[0], NULL)) {
+      number_of_pages[0] = want;
+      g_stats.PagesFromReserve += want;
+    } else {
+      while (number_of_pages[0] + step <= want && kit_take_reserved(step, step, &page_array[number_of_pages[0]], hint)) {
+        number_of_pages[0] += step;
+        g_stats.PagesFromReserve += step;
+        if (!hint) hint = kit_root_of_pfn(page_array[0]);
+      }
+      while (number_of_pages[0] + step <= want && kit_take_free(step, step, &page_array[number_of_pages[0]], hint)) {
+        number_of_pages[0] += step;
+        g_stats.PagesFromPool += step;
+      }
+    }
+  }
+  LeaveCriticalSection(&g_lock);
+  kit_trace_map(2, NULL, number_of_pages[0] ? page_array[0] : 0, (PVOID)(ULONG_PTR)number_of_pages[0]);
+  if (number_of_pages[0]) {
+    ULONG ri;
+    ULONG_PTR per[KIT_ROOTS];
+    RtlZeroMemory(per, sizeof per);
+    for (i = 0; i < number_of_pages[0]; i++) for (ri = 0; ri < g_root_count; ri++) per[ri] += kit_root_of_pfn(page_array[i]) == &g_root[ri];
+    for (ri = 0; ri < g_root_count; ri++) kit_note("alloc per root", (ULONGLONG)ri, (ULONGLONG)per[ri]);
+    kit_note("alloc first last", (ULONGLONG)page_array[0], (ULONGLONG)page_array[number_of_pages[0] - 1]);
+  }
+  if (number_of_pages[0] == 0) {
+    kit_report_failure("XMemAllocatePhysicalPages: arena exhausted", ERROR_NOT_ENOUGH_MEMORY);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
+static BOOL kit_map_one(PUCHAR page, ULONG_PTR pfn) {
+  KIT_ROOT *r = kit_root_of_addr(page);
+  ULONG_PTR slot = kit_slot_of(r, page);
+  KIT_ROOT *owner = kit_root_of_pfn(pfn);
+  ULONG_PTR i;
+  if (!kit_pfn_valid(pfn)) {
+    kit_report_failure("map: invalid page number", ERROR_INVALID_PARAMETER);
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  i = kit_pfn_index(pfn);
+  if (owner->MapCount[i] && owner->Home[i] == (ULONG_PTR)page) {
+    g_stats.IdentityMaps++;
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+  }
+  if (owner->MapCount[i] && !g_alias_mirror) {
+    g_stats.AliasRefused++;
+    kit_note("map refused: page already mapped", (ULONGLONG)pfn, (ULONGLONG)(ULONG_PTR)page);
+    kit_note("map refused: home of pfn, requested va", (ULONGLONG)owner->Home[i], (ULONGLONG)(ULONG_PTR)page);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
+  if (r->SlotState[slot] == KIT_SLOT_MAPPED && !kit_unmap_slot(r, slot)) return FALSE;
+  if (!kit_window_activate(r, kit_window_of_slot(r, slot))) {
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
+  if (owner->MapCount[i]) {
+    BOOL lazy = kit_alias_slot_lazy(r, kit_window_of_slot(r, slot));
+    if (!(lazy ? kit_alias_guard(page) : kit_alias_fill(page, owner, i))) {
+      SetLastError(ERROR_NOT_SUPPORTED);
+      return FALSE;
+    }
+    r->SlotState[slot] = KIT_SLOT_MAPPED;
+    r->SlotUsed[slot] = 1;
+    r->SlotAlias[slot] = 1;
+    r->SlotLazy[slot] = (UCHAR)(lazy ? KIT_SLOT_LAZY_ARMED : KIT_SLOT_EAGER);
+    r->SlotPfn[slot] = pfn;
+    owner->MapCount[i]++;
+    g_stats.AliasMirrors++;
+    if (g_stats.AliasMirrors <= 4) kit_note("alias mirror pfn, va", (ULONGLONG)pfn, (ULONGLONG)(ULONG_PTR)page);
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+  }
+  if (r->SlotUsed[slot]) {
+    if (owner->Store[i]) { memcpy(page, owner->Store[i], (SIZE_T)KIT_PAGE); kit_count_copy(); }
+    else RtlZeroMemory(page, (SIZE_T)KIT_PAGE);
+    g_stats.Fills++;
+  }
+  r->SlotState[slot] = KIT_SLOT_MAPPED;
+  r->SlotUsed[slot] = 1;
+  r->SlotLazy[slot] = 0;
+  owner->Home[i] = (ULONG_PTR)page;
+  owner->MapCount[i] = 1;
+  r->SlotPfn[slot] = pfn;
+  g_stats.Maps++;
+  return TRUE;
+}
+
+static BOOL kit_unmap_page(PUCHAR page) {
+  KIT_ROOT *r = kit_root_of_addr(page);
+  if (!r) return FALSE;
+  return kit_unmap_slot(r, kit_slot_of(r, page));
+}
+
+__declspec(dllexport) BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR number_of_pages, PULONG_PTR page_array) {
+  ULONG_PTR i;
+  KIT_ROOT *r;
+  if (!kit_ready()) return FALSE;
+  if (!page_array || !number_of_pages) {
+    SetLastError(number_of_pages ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS);
+    return page_array != NULL;
+  }
+  EnterCriticalSection(&g_lock);
+  for (i = 0; i < number_of_pages; i++) {
+    if (!kit_pfn_valid(page_array[i])) {
+      kit_report_failure("XMemFreePhysicalPages: unknown page number", ERROR_INVALID_PARAMETER);
+      LeaveCriticalSection(&g_lock);
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return FALSE;
+    }
+    r = kit_root_of_pfn(page_array[i]);
+    if (r->MapCount[kit_pfn_index(page_array[i])] != 0) {
+      kit_report_failure("XMemFreePhysicalPages: page still mapped", ERROR_BUSY);
+      LeaveCriticalSection(&g_lock);
+      SetLastError(ERROR_BUSY);
+      return FALSE;
+    }
+  }
+  for (i = 0; i < number_of_pages; i++) {
+    r = kit_root_of_pfn(page_array[i]);
+    if (r->Store[kit_pfn_index(page_array[i])]) HeapFree(g_heap, 0, r->Store[kit_pfn_index(page_array[i])]);
+    r->Store[kit_pfn_index(page_array[i])] = NULL;
+    r->HasData[kit_pfn_index(page_array[i])] = 0;
+    r->Occupied[kit_pfn_index(page_array[i])] = 0;
+  }
+  LeaveCriticalSection(&g_lock);
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
+static BOOL kit_inside_span(const KIT_SPAN *span, PUCHAR page, ULONG_PTR count) {
+  if ((ULONG_PTR)page & ((SIZE_T)KIT_PAGE - 1)) return FALSE;
+  if (page < span->Base || page >= span->Base + span->Size) return FALSE;
+  return (SIZE_T)count <= (span->Size - (SIZE_T)(page - span->Base)) >> KIT_PAGE_SHIFT;
+}
+
+static BOOL kit_store_page_outside(PUCHAR page, BOOL release_va) {
+  ULONG i;
+  for (i = 0; i < g_root_count; i++) {
+    KIT_ROOT *owner = &g_root[i];
+    ULONG_PTR k;
+    for (k = 0; k < owner->Pages; k++) {
+      if (!owner->MapCount[k] || owner->Home[k] != (ULONG_PTR)page) continue;
+      if (!owner->Store[k]) owner->Store[k] = (PUCHAR)HeapAlloc(g_heap, 0, (SIZE_T)KIT_PAGE);
+      if (!owner->Store[k]) {
+        kit_report_failure("outside unmap: store", ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+      }
+      memcpy(owner->Store[k], page, (SIZE_T)KIT_PAGE);
+      kit_count_copy();
+      owner->HasData[k] = 1;
+      owner->Home[k] = 0;
+      owner->MapCount[k] = 0;
+      if (release_va && !VirtualFree(page, (SIZE_T)KIT_PAGE, XMEM_MEM_RELEASE | XMEM_MEM_PRESERVE_PLACEHOLDER)) {
+        kit_report_failure("outside unmap: restore placeholder", GetLastError());
+        return FALSE;
+      }
+      g_stats.Unmaps++;
+      return TRUE;
+    }
+  }
+  return TRUE;
+}
+
+static BOOL kit_unmap_page_outside(PUCHAR page) {
+  return kit_store_page_outside(page, TRUE);
+}
+
+static VOID kit_fill_outside(PUCHAR page, ULONG_PTR pfn) {
+  KIT_ROOT *owner = kit_root_of_pfn(pfn);
+  ULONG_PTR i = kit_pfn_index(pfn);
+  if (owner->Store[i]) { memcpy(page, owner->Store[i], (SIZE_T)KIT_PAGE); kit_count_copy(); }
+  else RtlZeroMemory(page, (SIZE_T)KIT_PAGE);
+  g_stats.Fills++;
+  owner->Home[i] = (ULONG_PTR)page;
+  owner->MapCount[i] = 1;
+  g_stats.Maps++;
+}
+
+static BOOL kit_page_mapped_anywhere(ULONG_PTR pfn) {
+  KIT_ROOT *owner = kit_root_of_pfn(pfn);
+  return owner && owner->MapCount[kit_pfn_index(pfn)];
+}
+
+static ULONG_PTR kit_window_of_addr_value(ULONG_PTR at, ULONG_PTR *root_out) {
+  ULONG i;
+  for (i = 0; i < g_root_count; i++) {
+    KIT_ROOT *r = &g_root[i];
+    if (at >= (ULONG_PTR)r->Base && at < (ULONG_PTR)r->Base + r->Size) {
+      if (root_out) *root_out = i;
+      return (at - (ULONG_PTR)r->Base) / r->WindowBytes;
+    }
+  }
+  if (root_out) *root_out = ~(ULONG_PTR)0;
+  return ~(ULONG_PTR)0;
+}
+
+static VOID kit_note_aliases(const char *what, ULONG_PTR n, PULONG_PTR page_array, PUCHAR va) {
+  ULONG_PTR i, aliased = 0, first = 0, home = 0, home_root = 0, va_root = 0, home_win = 0, va_win = 0, first_at = 0;
+  if (!page_array) return;
+  for (i = 0; i < n; i++) {
+    KIT_ROOT *owner;
+    ULONG_PTR k;
+    if (!kit_pfn_valid(page_array[i])) continue;
+    owner = kit_root_of_pfn(page_array[i]);
+    k = kit_pfn_index(page_array[i]);
+    if (!owner->MapCount[k]) continue;
+    if (!aliased) {
+      first = page_array[i];
+      home = owner->Home[k];
+      first_at = (ULONG_PTR)(va + ((SIZE_T)i << KIT_PAGE_SHIFT));
+      home_win = kit_window_of_addr_value(home, &home_root);
+      va_win = kit_window_of_addr_value(first_at, &va_root);
+    }
+    aliased++;
+  }
+  if (!aliased) return;
+  kit_note(what, aliased, n);
+  kit_note("alias first pfn, requested va", first, first_at);
+  kit_note("alias home va, window", home, home_win);
+  kit_note("alias home root, requested root", home_root, va_root);
+  kit_note("alias requested window", va_win, first_at);
+}
+
+static BOOL kit_commit_run_in_placeholder(KIT_SPAN *span, PUCHAR at, SIZE_T bytes) {
+  PUCHAR base = span->Base;
+  SIZE_T head = (SIZE_T)(at - base), total = span->Size;
+  if (head + bytes > total) return FALSE;
+  if (!kit_placeholder_at(base, total)) {
+    kit_report_failure("outside commit: span is not one placeholder", ERROR_INVALID_ADDRESS);
+    SetLastError(ERROR_INVALID_ADDRESS);
+    return FALSE;
+  }
+  if (!VirtualFree(base, 0, XMEM_MEM_RELEASE)) {
+    kit_report_failure("outside commit: release placeholder", GetLastError());
+    return FALSE;
+  }
+  if (head && kit_virtual_alloc2(base, head, XMEM_MEM_RESERVE | XMEM_MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL) != base) {
+    kit_report_failure("outside commit: head placeholder", GetLastError());
+    return FALSE;
+  }
+  if (kit_virtual_alloc2(at, bytes, XMEM_MEM_RESERVE | XMEM_MEM_COMMIT, PAGE_READWRITE, NULL) != at) {
+    kit_report_failure("outside commit: committed run", GetLastError());
+    return FALSE;
+  }
+  if (head + bytes < total && kit_virtual_alloc2(at + bytes, total - head - bytes, XMEM_MEM_RESERVE | XMEM_MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL) != at + bytes) {
+    kit_report_failure("outside commit: tail placeholder", GetLastError());
+    return FALSE;
+  }
+  span->Placeholder = head + bytes < total;
+  return TRUE;
+}
+
+static VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn);
+
+static BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PULONG_PTR page_array) {
+  ULONG_PTR i;
+  if (!page_array) {
+    for (i = 0; i < count; i++) {
+      if (!kit_store_page_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), FALSE)) return FALSE;
+    }
+    return TRUE;
+  }
+  for (i = 0; i < count; i++) {
+    if (!kit_pfn_valid(page_array[i])) {
+      kit_report_failure("outside map: invalid page number", ERROR_INVALID_PARAMETER);
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return FALSE;
+    }
+    if (kit_page_mapped_anywhere(page_array[i])) {
+      g_stats.AliasRefused++;
+      kit_note("outside map refused: page already mapped", (ULONGLONG)page_array[i], (ULONGLONG)(ULONG_PTR)page);
+      kit_note("outside map refused: home of pfn, requested va", (ULONGLONG)kit_root_of_pfn(page_array[i])->Home[kit_pfn_index(page_array[i])], (ULONGLONG)(ULONG_PTR)page);
+      SetLastError(ERROR_NOT_SUPPORTED);
+      return FALSE;
+    }
+  }
+  for (i = 0; i < count; i++) {
+    if (!kit_store_page_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), FALSE)) return FALSE;
+  }
+  {
+    LARGE_INTEGER f, c0, c1;
+    BOOL fresh = TRUE;
+    for (i = 0; i < count; i++) {
+      KIT_ROOT *owner = kit_root_of_pfn(page_array[i]);
+      ULONG_PTR k = kit_pfn_index(page_array[i]);
+      if (owner->Store[k] || owner->HasData[k]) {
+        fresh = FALSE;
+        break;
+      }
+    }
+    QueryPerformanceCounter(&c0);
+    if (!kit_commit_run_in_placeholder(span, page, (SIZE_T)count << KIT_PAGE_SHIFT)) return FALSE;
+    if (!fresh) {
+      for (i = 0; i < count; i++) kit_fill_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i]);
+    } else {
+      for (i = 0; i < count; i++) kit_mark_fresh_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i]);
+    }
+    QueryPerformanceCounter(&c1);
+    QueryPerformanceFrequency(&f);
+    kit_note("virtual map run: pages, fresh, ms*1000", (ULONGLONG)count, (ULONGLONG)(fresh ? 1 : 0));
+    kit_note("virtual map run ms*1000", (ULONGLONG)(((c1.QuadPart - c0.QuadPart) * 1000000) / f.QuadPart), (ULONGLONG)(ULONG_PTR)page);
+  }
+  return TRUE;
+}
+
+static VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn) {
+  KIT_ROOT *owner = kit_root_of_pfn(pfn);
+  ULONG_PTR i = kit_pfn_index(pfn);
+  owner->Home[i] = (ULONG_PTR)page;
+  owner->MapCount[i] = 1;
+  g_stats.Maps++;
+}
+
+static BOOL kit_map_one_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR pfn) {
+  return kit_map_run_outside(span, page, 1, &pfn);
+}
+
+__declspec(dllexport) PVOID WINAPI XMemMapPhysicalPages(PVOID virtual_address, ULONG_PTR number_of_pages, PULONG_PTR page_array) {
+  PUCHAR page = (PUCHAR)virtual_address;
+  KIT_SPAN *span;
+  ULONG_PTR i = 0;
+  BOOL ok = TRUE;
+  if (!page || !kit_ready() || !kit_arena_ready()) {
+    kit_report_failure("XMemMapPhysicalPages: null address or arena unavailable", page ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER);
+    SetLastError(page ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER);
+    return NULL;
+  }
+  EnterCriticalSection(&g_lock);
+  span = kit_span_find(page);
+  if (span && span->Mappable) kit_note_aliases("alias pages in map", number_of_pages, page_array, page);
+  if (!span || !span->Mappable || !kit_inside_span(span, page, number_of_pages)) {
+    kit_report_failure("XMemMapPhysicalPages: address is not inside an xmem mappable reservation", ERROR_INVALID_ADDRESS);
+    SetLastError(ERROR_INVALID_ADDRESS);
+    LeaveCriticalSection(&g_lock);
+    return NULL;
+  }
+  while (i < number_of_pages && ok) {
+    if (!span->InArena) {
+      ok = kit_map_run_outside(span, page, number_of_pages, page_array);
+      i = ok ? number_of_pages : i;
+    } else if (!page_array) ok = kit_unmap_page(page + ((SIZE_T)i << KIT_PAGE_SHIFT));
+    else ok = kit_map_one(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i]);
+    i++;
+  }
+  if (ok) kit_note("virtual map", (ULONGLONG)(ULONG_PTR)page, (ULONGLONG)number_of_pages);
+  else kit_note("virtual map failed at page", (ULONGLONG)i, (ULONGLONG)(ULONG_PTR)page);
+  if (ok) kit_note_alias_summary("map");
+  kit_alias_evaluate();
+  LeaveCriticalSection(&g_lock);
+  kit_trace_map(0, virtual_address, number_of_pages, ok ? virtual_address : NULL);
+  if (!ok) return NULL;
+  SetLastError(ERROR_SUCCESS);
+  return virtual_address;
+}
+
+__declspec(dllexport) BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID *virtual_address_array, ULONG_PTR number_of_pages, PULONG_PTR page_array) {
+  ULONG_PTR i;
+  BOOL ok = TRUE;
+  if (!virtual_address_array) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (number_of_pages == 0) return TRUE;
+  if (!kit_ready() || !kit_arena_ready()) {
+    kit_report_failure("XMemMapPhysicalPagesScatter: arena unavailable", ERROR_NOT_SUPPORTED);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
+  EnterCriticalSection(&g_lock);
+  kit_note_aliases("alias pages in scatter", number_of_pages, page_array, (PUCHAR)virtual_address_array[0]);
+  for (i = 0; i < number_of_pages && ok; i++) {
+    PUCHAR page = (PUCHAR)virtual_address_array[i];
+    KIT_SPAN *span = page ? kit_span_find(page) : NULL;
+    ULONG_PTR pfn = page_array ? page_array[i] : 0;
+    if (!span || !span->Mappable || !kit_inside_span(span, page, 1)) {
+      kit_report_failure("scatter: address is not inside an xmem mappable reservation", ERROR_INVALID_ADDRESS);
+      SetLastError(ERROR_INVALID_ADDRESS);
+      ok = FALSE;
+      break;
+    }
+    if (!span->InArena) ok = pfn ? kit_map_one_outside(span, page, pfn) : kit_unmap_page_outside(page);
+    else ok = pfn ? kit_map_one(page, pfn) : kit_unmap_page(page);
+  }
+  if (ok) kit_note_alias_summary("scatter");
+  kit_alias_evaluate();
+  LeaveCriticalSection(&g_lock);
+  kit_trace_map(1, number_of_pages ? virtual_address_array[0] : NULL, number_of_pages, ok ? (PVOID)1 : NULL);
+  if (!ok) return FALSE;
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
