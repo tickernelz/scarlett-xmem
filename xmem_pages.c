@@ -238,7 +238,6 @@ static BOOL kit_phys_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {
   }
   r->SlotPfn[slot] = 0;
   r->SlotLazy[slot] = 0;
-  r->SlotState[slot] = KIT_SLOT_FREE;
   g_stats.Unmaps++;
   return TRUE;
 }
