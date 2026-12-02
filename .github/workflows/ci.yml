@@ -33,6 +33,15 @@ jobs:
             | grep -v -E '^\+[[:space:]]*#!' \
             | grep -v -E '^\+[[:space:]]*#[[:space:]]*(include|if|ifdef|ifndef|else|elif|endif|define|undef|pragma|error|line)([^A-Za-z0-9_]|$)' || true)
           [ -z "$added" ] || { echo "$added"; exit 1; }
+      - name: No task ids in the tree
+        run: |
+          hits=$(git grep -inE 'zha[-_]?[0-9]{3,}' || true)
+          [ -z "$hits" ] || { echo "$hits"; exit 1; }
+          tmp=$(mktemp -d)
+          git -C "$tmp" init -q
+          printf 'Z%sA-999\n' H > "$tmp/control.txt"
+          git -C "$tmp" add control.txt
+          git -C "$tmp" grep -inE 'zha[-_]?[0-9]{3,}' >/dev/null || { echo 'negative control: a task id must fail the check'; exit 1; }
       - name: File size budget
         run: bash tools/check-file-size.sh
       - name: File size budget negative control

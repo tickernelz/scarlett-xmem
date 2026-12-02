@@ -1,0 +1,57 @@
+name: Bug report
+description: A run stops, crashes, or answers wrongly
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for measuring. A report with log lines and hashes can be reproduced; one without cannot.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: One or two sentences, in plain words.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+      description: The next milestone you expected the run to reach, and why you expected it.
+    validations:
+      required: true
+  - type: textarea
+    id: hashes
+    attributes:
+      label: Build and DLL hashes
+      description: Output of these two commands.
+      value: |
+        git rev-parse HEAD
+        sha256sum xmem.dll
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: Every xmem_kit line from the run log, unedited. Trim path prefixes if you must and say so.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: platform
+    attributes:
+      label: Platform
+      description: GPU and driver, Mesa and vkd3d-proton versions, Wine version, kernel.
+      placeholder: RX 6800 XT, Mesa 25.x RADV, vkd3d-proton <sha>, Wine 11.21, Fedora 44, kernel 7.x
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: How you ran it
+      description: The build and test commands, and any XMEM_KIT_ variables you set.
+      render: sh
+    validations:
+      required: true
