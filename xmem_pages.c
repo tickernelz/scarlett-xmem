@@ -188,6 +188,186 @@ static BOOL kit_unmap_page(PUCHAR page) {
   return kit_unmap_slot(r, kit_slot_of(r, page));
 }
 
+typedef struct _KIT_PHYS_ALLOC {
+  PUCHAR Va;
+  ULONG_PTR Pages;
+  PULONG_PTR Pfns;
+  KIT_ROOT *Root;
+  ULONG_PTR Slot;
+} KIT_PHYS_ALLOC;
+
+static KIT_PHYS_ALLOC *g_phys_allocs;
+static ULONG g_phys_alloc_count;
+static ULONG g_phys_alloc_cap;
+
+static BOOL kit_phys_find_run(KIT_ROOT *r, ULONG_PTR pages, SIZE_T min_alignment, ULONG_PTR *slot_out) {
+  ULONG_PTR c, run;
+  for (c = 0; c + pages <= r->Pages; c++) {
+    PUCHAR at = r->Base + (SIZE_T)(c << KIT_PAGE_SHIFT);
+    if (((ULONG_PTR)at & ((ULONG_PTR)min_alignment - 1)) != 0) continue;
+    if (!r->WindowActive[kit_window_of_slot(r, c)]) continue;
+    if (kit_window_of_slot(r, c) != kit_window_of_slot(r, c + pages - 1)) continue;
+    run = 0;
+    while (run < pages && r->SlotState[c + run] == KIT_SLOT_FREE) run++;
+    if (run < pages) {
+      c += run;
+      continue;
+    }
+    *slot_out = c;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static BOOL kit_phys_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {
+  ULONG_PTR pfn;
+  KIT_ROOT *owner;
+  ULONG_PTR i;
+  if (r->SlotState[slot] != KIT_SLOT_MAPPED) return TRUE;
+  if (r->SlotAlias[slot]) return kit_unmap_slot(r, slot);
+  pfn = r->SlotPfn[slot];
+  if (pfn) {
+    owner = kit_root_of_pfn(pfn);
+    if (owner) {
+      i = kit_pfn_index(pfn);
+      if (owner->Home[i] == (ULONG_PTR)(r->Base + (SIZE_T)(slot << KIT_PAGE_SHIFT))) {
+        if (owner->MapCount[i]) owner->MapCount[i]--;
+        owner->Home[i] = 0;
+      }
+    }
+  }
+  r->SlotPfn[slot] = 0;
+  r->SlotLazy[slot] = 0;
+  g_stats.Unmaps++;
+  return TRUE;
+}
+
+static VOID kit_phys_release_pages(PULONG_PTR pfns, ULONG_PTR count) {
+  ULONG_PTR i;
+  for (i = 0; i < count; i++) {
+    KIT_ROOT *owner = kit_root_of_pfn(pfns[i]);
+    ULONG_PTR k = kit_pfn_index(pfns[i]);
+    if (owner->MapCount[k]) continue;
+    if (owner->Store[k]) HeapFree(g_heap, 0, owner->Store[k]);
+    owner->Store[k] = NULL;
+    owner->HasData[k] = 0;
+    owner->Occupied[k] = 0;
+  }
+}
+
+static BOOL kit_phys_register(PUCHAR va, PULONG_PTR pfns, ULONG_PTR pages, KIT_ROOT *r, ULONG_PTR slot) {
+  if (g_phys_alloc_count == g_phys_alloc_cap) {
+    ULONG cap = g_phys_alloc_cap ? g_phys_alloc_cap * 2 : 8;
+    KIT_PHYS_ALLOC *next = (KIT_PHYS_ALLOC *)HeapAlloc(g_heap, 0, (SIZE_T)(cap * sizeof *next));
+    if (!next) return FALSE;
+    if (g_phys_allocs) {
+      memcpy(next, g_phys_allocs, (SIZE_T)(g_phys_alloc_count * sizeof *next));
+      HeapFree(g_heap, 0, g_phys_allocs);
+    }
+    g_phys_allocs = next;
+    g_phys_alloc_cap = cap;
+  }
+  g_phys_allocs[g_phys_alloc_count].Va = va;
+  g_phys_allocs[g_phys_alloc_count].Pages = pages;
+  g_phys_allocs[g_phys_alloc_count].Pfns = pfns;
+  g_phys_allocs[g_phys_alloc_count].Root = r;
+  g_phys_allocs[g_phys_alloc_count].Slot = slot;
+  g_phys_alloc_count++;
+  return TRUE;
+}
+
+PVOID kit_phys_alloc(SIZE_T size, SIZE_T alignment) {
+  ULONG_PTR pages = (ULONG_PTR)(size >> KIT_PAGE_SHIFT) + (((size & ((SIZE_T)KIT_PAGE - 1)) != 0) ? 1 : 0);
+  SIZE_T min_alignment = alignment < (SIZE_T)KIT_PAGE ? (SIZE_T)KIT_PAGE : alignment;
+  PULONG_PTR pfns;
+  KIT_ROOT *r = NULL;
+  ULONG_PTR slot = 0, i, taken = 0, mapped = 0;
+  PUCHAR va;
+  ULONG order;
+  if (pages == 0) pages = 1;
+  if (g_root_count == 0) {
+    kit_report_failure("XMemAllocDefault: physical arena unavailable", ERROR_NOT_SUPPORTED);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return NULL;
+  }
+  pfns = (PULONG_PTR)HeapAlloc(g_heap, 0, (SIZE_T)(pages * sizeof *pfns));
+  if (!pfns) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+  }
+  EnterCriticalSection(&g_lock);
+  for (order = 0; order < KIT_ROOTS && !r; order++) {
+    KIT_ROOT *cand = &g_root[order == 0 ? KIT_ROOT_BIG : KIT_ROOT_LOW];
+    if (!cand->Base || pages > cand->Pages) continue;
+    if (kit_phys_find_run(cand, pages, min_alignment, &slot)) r = cand;
+  }
+  if (!r) {
+    LeaveCriticalSection(&g_lock);
+    HeapFree(g_heap, 0, pfns);
+    kit_report_failure("XMemAllocDefault: no free run for the physical allocation", ERROR_NOT_ENOUGH_MEMORY);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+  }
+  va = r->Base + (SIZE_T)(slot << KIT_PAGE_SHIFT);
+  for (i = 0; i < pages; i++) r->SlotState[slot + i] = KIT_SLOT_RESERVED;
+  while (taken < pages && kit_take_free(1, 1, pfns + taken, r)) taken++;
+  if (taken == pages) {
+    for (i = 0; i < pages; i++) {
+      if (!kit_map_one(va + (SIZE_T)(i << KIT_PAGE_SHIFT), pfns[i])) break;
+      mapped++;
+    }
+  }
+  if (mapped != pages || !kit_phys_register(va, pfns, pages, r, slot)) {
+    for (i = 0; i < pages; i++) kit_phys_unmap_slot(r, slot + i);
+    for (i = 0; i < pages; i++) r->SlotState[slot + i] = KIT_SLOT_FREE;
+    kit_phys_release_pages(pfns, taken);
+    LeaveCriticalSection(&g_lock);
+    HeapFree(g_heap, 0, pfns);
+    kit_report_failure("XMemAllocDefault: physical allocation failed", ERROR_NOT_ENOUGH_MEMORY);
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+  }
+  LeaveCriticalSection(&g_lock);
+  kit_note("physical alloc", (ULONGLONG)(ULONG_PTR)va, (ULONGLONG)pages);
+  SetLastError(ERROR_SUCCESS);
+  return va;
+}
+
+BOOL kit_phys_free(PVOID address) {
+  ULONG idx;
+  KIT_PHYS_ALLOC a;
+  ULONG_PTR i;
+  EnterCriticalSection(&g_lock);
+  for (idx = 0; idx < g_phys_alloc_count; idx++) if ((PUCHAR)address == g_phys_allocs[idx].Va) break;
+  if (idx == g_phys_alloc_count) {
+    LeaveCriticalSection(&g_lock);
+    return FALSE;
+  }
+  a = g_phys_allocs[idx];
+  for (i = 0; i < a.Pages; i++) {
+    if (!kit_phys_unmap_slot(a.Root, a.Slot + i)) {
+      kit_report_failure("XMemFreeDefault: physical page unmap", ERROR_NOT_ENOUGH_MEMORY);
+      LeaveCriticalSection(&g_lock);
+      return TRUE;
+    }
+  }
+  for (i = 0; i < a.Pages; i++) a.Root->SlotState[a.Slot + i] = KIT_SLOT_FREE;
+  kit_phys_release_pages(a.Pfns, a.Pages);
+  HeapFree(g_heap, 0, a.Pfns);
+  g_phys_allocs[idx] = g_phys_allocs[--g_phys_alloc_count];
+  LeaveCriticalSection(&g_lock);
+  return TRUE;
+}
+
+VOID kit_phys_shutdown(void) {
+  ULONG i;
+  for (i = 0; i < g_phys_alloc_count; i++) if (g_phys_allocs[i].Pfns) HeapFree(g_heap, 0, g_phys_allocs[i].Pfns);
+  if (g_phys_allocs) HeapFree(g_heap, 0, g_phys_allocs);
+  g_phys_allocs = NULL;
+  g_phys_alloc_count = 0;
+  g_phys_alloc_cap = 0;
+}
+
 __declspec(dllexport) BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR number_of_pages, PULONG_PTR page_array) {
   ULONG_PTR i;
   KIT_ROOT *r;

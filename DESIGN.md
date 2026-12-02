@@ -315,17 +315,17 @@ xmem.dll is built from one file per responsibility. No file owns behaviour that 
 
 | file | lines | owns |
 | --- | --- | --- |
-| xmem_internal.h | 276 | shared constants, types, global state, prototypes |
+| xmem_internal.h | 279 | shared constants, types, global state, prototypes |
 | xmem_arena.c | 659 | global state, debug lines, budget config, arena reservations, spans, window activation, placeholder replace, XMemVirtualAlloc |
-| xmem_pages.c | 488 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter |
+| xmem_pages.c | 646 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter, physical XMemAllocDefault blocks |
 | xmem_alias.c | 194 | lazy and eager mirror, write watch, VEH, alias flush bookkeeping |
 | xmem_adopt.c | 396 | adopted game reservations, VirtualFree hook, window accessors and their exports |
-| xmem_exports.c | 319 | stats, transfer and tools stubs, XMemAlloc and XMemFree, XAlloc alignment, DllMain |
+| xmem_exports.c | 325 | stats, transfer and tools stubs, XMemAlloc and XMemFree, XAlloc alignment, DllMain |
 
 The split is a move: every function body is the pre-split body line for line. Only linkage changed (a helper that crosses a
 file boundary is no longer static) and the adopt types moved to the header. Evidence: the concatenation of the five files
 equals the old xmem_kit.c body apart from those declarations, the export name table and ordinals are unchanged, and the CPU
-test passes with the same check count (85 default, 89 mirror and eager, 181 adaptive; 105 with the 6,720-page bench).
+test passed with the same check count at the split (85 default; 99 since the physical XMemAllocDefault checks landed).
 
 File-size budget: `tools/check-file-size.sh` fails a tracked file above 2000 lines unless it is listed in `.filesize-allow`,
 and warns above the 1000-line target. CI runs it plus a negative control: 2100 lines fails, 1100 lines warns, and an

@@ -25,6 +25,9 @@ typedef VOID (WINAPI *FN_Stats)(void *);
 typedef ULONG_PTR (WINAPI *FN_Flush)(VOID);
 typedef BOOL (WINAPI *FN_CopyBytes)(UINT64 *);
 typedef BOOL (WINAPI *FN_Budget)(UINT64, UINT64);
+typedef PVOID (WINAPI *FN_AllocDefault)(SIZE_T, ULONGLONG);
+typedef VOID (WINAPI *FN_FreeDefault)(PVOID, ULONGLONG);
+typedef BOOL (WINAPI *FN_IsPhysical)(PVOID);
 
 #define PAGE 0x10000ULL
 #define XMEM_MAPPABLE 0x20ULL
@@ -220,6 +223,59 @@ int main(int argc, char **argv) {
   CHECK(mpp(res, 32, NULL) == res && mpp(res + 32 * PAGE, 32, NULL) == res + 32 * PAGE, "unmap all");
   CHECK(fpp(64, pfn), "free after unmap -> TRUE");
   CHECK(wcount() == 1 && wof((UINT64)(ULONG_PTR)res, &w), "window stays active (committed) after unmapping");
+  {
+    FN_AllocDefault kad = (FN_AllocDefault)(void (*)(void))GetProcAddress(m, "XMemAllocDefault");
+    FN_FreeDefault kfd = (FN_FreeDefault)(void (*)(void))GetProcAddress(m, "XMemFreeDefault");
+    FN_IsPhysical ip = (FN_IsPhysical)(void (*)(void))GetProcAddress(m, "xmem_kit_is_physical_address");
+    PUCHAR pb, pl;
+    ULONG_PTR k;
+    int same = 1;
+    CHECK(kad != NULL && kfd != NULL && ip != NULL, "physical: default allocator exports resolve");
+    pb = (PUCHAR)kad(0x60000, 0xF0814000ULL);
+    CHECK(pb != NULL && ((ULONG_PTR)pb & (PAGE - 1)) == 0, "physical: 384 KiB Audio block is served, 64 KiB aligned");
+    pb[0] = 0xA5;
+    pb[0x5FFFF] = 0x5A;
+    CHECK(pb[0] == 0xA5 && pb[0x5FFFF] == 0x5A, "physical: the block reads back at both ends");
+    CHECK(ip(pb), "physical: the block is an arena physical address");
+    pl = (PUCHAR)kad(0xA00000, 0xF0814000ULL);
+    CHECK(pl != NULL && ((ULONG_PTR)pl & (PAGE - 1)) == 0, "physical: 10 MiB Audio block is served");
+    for (k = 0; k < 160; k++) pl[k * PAGE] = (UCHAR)(k + 1);
+    for (k = 0; k < 160; k++) if (pl[k * PAGE] != (UCHAR)(k + 1)) same = 0;
+    CHECK(same, "physical: every page of the 10 MiB block reads back");
+    kfd(pl, 0xF0814000ULL);
+    pl = (PUCHAR)kad(0xA00000, 0xF0814000ULL);
+    CHECK(pl != NULL, "physical: the freed 10 MiB block is reusable at once");
+    same = 1;
+    for (k = 0; k < 160; k++) if (pl[k * PAGE] != 0) same = 0;
+    CHECK(same, "physical: the reused block reads zeroes, not the previous bytes");
+    kfd(pl, 0xF0814000ULL);
+    kfd(pb, 0xF0814000ULL);
+    CHECK(kad(0x1000000000ULL, 0xF0814000ULL) == NULL, "physical: a block beyond the arena is refused with NULL");
+    {
+      ULONG_PTR cap = 600000, got = 0, n;
+      ULONG_PTR *pool = (ULONG_PTR *)malloc(cap * sizeof *pool);
+      CHECK(pool != NULL, "physical: pool array for the exhaustion run");
+      while (got + 32 <= cap) {
+        n = (cap - got) & ~(ULONG_PTR)31;
+        if (!app(0x20000000ULL, &n, pool + got) || n == 0) break;
+        got += n;
+      }
+      while (got < cap) {
+        n = cap - got;
+        if (!app(0, &n, pool + got) || n == 0) break;
+        got += n;
+      }
+      printf("     pool exhausted with %llu pages taken\n", (unsigned long long)got);
+      CHECK(got > 0, "physical: pool pages taken for exhaustion");
+      pb = (PUCHAR)kad(0x60000, 0xF0814000ULL);
+      CHECK(pb == NULL, "physical: allocation with the page pool exhausted returns NULL");
+      CHECK(fpp(got, pool), "physical: exhausted pool freed");
+      pb = (PUCHAR)kad(0x60000, 0xF0814000ULL);
+      CHECK(pb != NULL, "physical: the same block succeeds once the pool is freed");
+      if (pb) kfd(pb, 0xF0814000ULL);
+      free(pool);
+    }
+  }
   {
     ULONG_PTR big[65536], nb = 32753, nb2 = 44113, big2[65536];
     PUCHAR r196, piece;
