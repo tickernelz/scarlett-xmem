@@ -71,6 +71,13 @@ bash test.sh
 
 Build and test from a clean clone, the checks every change runs, and the code rules are in [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports with a run log and DLL hashes, and pull requests that pass the checks, are the fastest way to help.
 
+Where help is wanted:
+
+- **The mirror write-back.** Whether the write-back must be bidirectional (canonical writes after a mirror exists) is an open measurement (DESIGN.md section 9).
+- **Adopted windows beyond buffers.** The GPU reads an adopted window for buffers; a 2D texture is refused by vkd3d-proton today.
+- **The budget guard in a real run.** The guard is proven on the CPU test; arming it in a game run needs the graphics shim's memstats call.
+- **Another card.** Every number here is from one AMD GPU. A run log from NVIDIA or Intel, even a failing one, is evidence.
+
 ## `06 / license`
 
 MIT, see [LICENSE](LICENSE). The GDKX headers are not part of this repository.
