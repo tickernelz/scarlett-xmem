@@ -36,7 +36,7 @@ with exactly one line). XMEM_KIT_ALIAS=mirror or eager adds the mirror checks (8
 XMEM_KIT_ARENA_MB=1536); adaptive adds three window scenarios (181 checks).
 
 CI runs `tools/check-file-size.sh`: a tracked file above 2000 lines fails unless it is listed in `.filesize-allow`, and a
-file above the 1000-line target warns. Source layout: DESIGN.md section 16.
+file above the 1000-line target warns. CI also runs `tools/check-comments.py`, which fails on a block of three or more comment lines, a docstring over two lines or a comment-heavy file, and its controls in `tools/test_check_comments.py`. Source layout: DESIGN.md section 16.
 
 ## Arena
 
