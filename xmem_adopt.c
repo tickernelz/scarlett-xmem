@@ -26,6 +26,8 @@ static KIT_WINDOW_RELEASED g_adopted_watch;
 static KIT_VIRTUAL_FREE g_virtual_free;
 static volatile LONG g_virtual_free_state;
 static KIT_READ_FILE g_read_file;
+static KIT_QUERY_FILE g_query_file;
+static volatile LONG g_read_file_calls;
 static volatile LONG g_read_file_state;
 
 static ULONG kit_adopted_limit(VOID) {
@@ -358,13 +360,34 @@ static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type)
   return ok;
 }
 
+static BOOL kit_handle_synchronous(HANDLE file) {
+  ULONG_PTR status_block[2] = {0, 0};
+  ULONG mode = 0;
+  if (!g_query_file || g_query_file(file, status_block, &mode, sizeof mode, 16) < 0) return FALSE;
+  return (mode & 0x30) != 0;
+}
+
 static BOOL WINAPI kit_read_file_hook(HANDLE file, PVOID buffer, DWORD bytes, PDWORD read, LPOVERLAPPED overlapped) {
+  BOOL synchronous, ok;
+  DWORD error;
+  SIZE_T written = 0;
+  ULONG_PTR opened;
+  LONG calls;
   if (!g_read_file) {
     SetLastError(ERROR_INVALID_FUNCTION);
     return FALSE;
   }
-  if (buffer && bytes && g_state == KIT_STATE_READY) kit_alias_prepare_write(buffer, bytes);
-  return g_read_file(file, buffer, bytes, read, overlapped);
+  if (!buffer || !bytes || g_state != KIT_STATE_READY || !kit_alias_touches(buffer, bytes)) return g_read_file(file, buffer, bytes, read, overlapped);
+  synchronous = kit_handle_synchronous(file);
+  opened = kit_alias_prepare_write(buffer, bytes, synchronous);
+  ok = g_read_file(file, buffer, bytes, read, overlapped);
+  error = GetLastError();
+  if (ok) written = read ? (SIZE_T)*read : overlapped ? (SIZE_T)overlapped->InternalHigh : 0;
+  if (synchronous) kit_alias_finish_write(buffer, bytes, written);
+  calls = InterlockedIncrement(&g_read_file_calls);
+  if (opened && (calls & (calls - 1)) == 0) kit_note("read file into mirror pages: calls, pages opened by this call", (ULONGLONG)calls, (ULONGLONG)opened);
+  SetLastError(error);
+  return ok;
 }
 
 static BOOL kit_patch_title_import(const char *name, ULONG_PTR hook, ULONG_PTR *original) {
@@ -401,11 +424,10 @@ static BOOL kit_patch_title_import(const char *name, ULONG_PTR hook, ULONG_PTR *
 BOOL kit_hook_title_read_file(VOID) {
   BOOL patched;
   char line[96];
-  ULONG_PTR original = 0;
   LONG state = InterlockedCompareExchange(&g_read_file_state, 1, 0);
   if (state != 0) return state == 2;
-  patched = kit_patch_title_import("ReadFile", (ULONG_PTR)(void (*)(void))kit_read_file_hook, &original);
-  if (original) g_read_file = (KIT_READ_FILE)(void (*)(void))original;
+  g_query_file = (KIT_QUERY_FILE)(void (*)(void))GetProcAddress(GetModuleHandleA("ntdll"), "NtQueryInformationFile");
+  patched = kit_patch_title_import("ReadFile", (ULONG_PTR)(void (*)(void))kit_read_file_hook, (ULONG_PTR *)&g_read_file);
   InterlockedExchange(&g_read_file_state, patched ? 2 : 3);
   _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] read file hook patched=%d", patched ? 1 : 0);
   OutputDebugStringA(line);
@@ -415,11 +437,9 @@ BOOL kit_hook_title_read_file(VOID) {
 BOOL kit_hook_title_virtual_free(VOID) {
   BOOL patched;
   char line[96];
-  ULONG_PTR original = 0;
   LONG state = InterlockedCompareExchange(&g_virtual_free_state, 1, 0);
   if (state != 0) return state == 2;
-  patched = kit_patch_title_import("VirtualFree", (ULONG_PTR)(void (*)(void))kit_virtual_free_hook, &original);
-  if (!g_virtual_free && original) g_virtual_free = (KIT_VIRTUAL_FREE)(void (*)(void))original;
+  patched = kit_patch_title_import("VirtualFree", (ULONG_PTR)(void (*)(void))kit_virtual_free_hook, (ULONG_PTR *)&g_virtual_free);
   InterlockedExchange(&g_virtual_free_state, patched ? 2 : 3);
   _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] virtual free hook patched=%d", patched ? 1 : 0);
   OutputDebugStringA(line);

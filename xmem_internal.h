@@ -137,6 +137,9 @@ typedef struct _KIT_WINDOW {
 #define KIT_SLOT_EAGER                  0
 #define KIT_SLOT_LAZY_ARMED             1
 #define KIT_SLOT_LAZY_FILLED            2
+#define KIT_SLOT_LAZY_PENDING           3
+#define KIT_ALIAS_WATCHED               1
+#define KIT_ALIAS_OPEN                  2
 #define KIT_ALIAS_MODE_LAZY             0
 #define KIT_ALIAS_MODE_EAGER            1
 #define KIT_ADAPT_EAGER_PERMILLE        800
@@ -168,6 +171,7 @@ typedef struct _KIT_STATS {
 
 typedef BOOL (WINAPI *KIT_VIRTUAL_FREE)(PVOID, SIZE_T, DWORD);
 typedef BOOL (WINAPI *KIT_READ_FILE)(HANDLE, PVOID, DWORD, PDWORD, LPOVERLAPPED);
+typedef LONG (WINAPI *KIT_QUERY_FILE)(HANDLE, PVOID, PVOID, ULONG, ULONG);
 
 typedef struct _KIT_ADOPTED {
   UINT64 Base;
@@ -254,7 +258,9 @@ __declspec(dllexport) UINT32 WINAPI xmem_kit_window_adopted_count(VOID);
 __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW *out);
 BOOL kit_hook_title_virtual_free(VOID);
 BOOL kit_hook_title_read_file(VOID);
-VOID kit_alias_prepare_write(PVOID at, SIZE_T bytes);
+BOOL kit_alias_touches(PVOID at, SIZE_T bytes);
+ULONG_PTR kit_alias_prepare_write(PVOID at, SIZE_T bytes, BOOL skip_covered);
+VOID kit_alias_finish_write(PVOID at, SIZE_T bytes, SIZE_T written);
 __declspec(dllexport) PVOID WINAPI xmem_kit_arena_base(VOID);
 __declspec(dllexport) SIZE_T WINAPI xmem_kit_arena_size(VOID);
 __declspec(dllexport) BOOL WINAPI xmem_kit_is_physical_address(PVOID address);
