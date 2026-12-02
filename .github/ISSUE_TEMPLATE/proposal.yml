@@ -1,0 +1,45 @@
+name: Area proposal
+description: A piece of console behaviour you want to implement or measure
+labels: ["proposal"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - arena reservations
+        - windows
+        - page mapping and aliasing
+        - adopted windows
+        - budget guard
+        - tools and documentation
+    validations:
+      required: true
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: What the console does
+      description: The function, structure or contract involved, and what the game expects from it. Cite the header or the binary address when you have it.
+    validations:
+      required: true
+  - type: textarea
+    id: measurement
+    attributes:
+      label: How you will prove it
+      description: The log line, counter, test or run that will show it works, before you write the code.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence so far
+      description: Run logs, disassembly, header excerpts, or the lack of them. Say which claims are guesses.
+    validations:
+      required: false
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Ground rules
+      options:
+        - label: I have read CONTRIBUTING.md and the rules apply to this work.
+          required: true

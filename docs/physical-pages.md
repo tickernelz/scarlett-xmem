@@ -1,0 +1,27 @@
+# Physical pages
+
+A PFN is the global page number across both reservations (`PfnBase` of the reservation + slot + 1); Occupied means owned by the game. A PFN from any reservation may be mapped to a VA of any reservation: the game allocates 32753 + 44113 pfn without a reservation, then maps some of them onto GPU heap slices below 4 GiB.
+
+`XMemAllocatePhysicalPages(n)` takes from the game's placeholder reservation (span `InArena+Placeholder`) when it fits, then per page, then from free slots. `XMemMapPhysicalPages(va, pfn)` maps a pfn to any VA inside the reservation, not identity: when the pfn was never mapped or was unmapped, its contents (a 64 KiB store) are copied to the VA, `Home[pfn] = VA`, `MapCount[pfn] = 1`. A CPU write at the game VA is a write to the page of the window that `d3d12_xs` opened as a heap, so the GPU reads it directly, with no flush and no mirror. `XMemMapPhysicalPages(va, n, NULL)` unmaps: the VA contents are saved into the pfn store and the slot returns to RESERVED. `xmem_kit_resolve(pfn) = Home[pfn]`, NULL when not mapped.
+
+## Aliasing
+
+Mapping an already-mapped pfn to a second VA is allowed by the GDK (`xmemmapphysicalpages.md:40`) but refused by default here: NULL/FALSE plus `ERROR_NOT_SUPPORTED` plus `AliasRefused` plus `[xmem_kit] map refused`. Only a section can alias, and a section is Substituted on this box.
+
+With `XMEM_KIT_ALIAS=mirror` the second VA is served as a mirror instead: the page is armed `PAGE_NOACCESS` and copied from the canonical page on the first read or write fault (lazy per-page fill, one 64 KiB copy per touched page), then one write-watch fault per written page, a write-back at unmap, and `xmem_kit_alias_flush()` for callers that must publish before a submission. A lazy page is never written back: the canonical page is still the source. `XMEM_KIT_ALIAS=eager` keeps the whole-copy-at-map behaviour for measurement. `XMEM_KIT_ALIAS=adaptive` starts every window lazy and switches one window to eager for its next maps when at least 80% of its retired lazy pages had been filled (samples of 1,024 pages or more), then re-probes after 65,536 eager retirements; a switch never touches slots that are already mapped (DESIGN.md section 12).
+
+A remap of a pfn onto its own VA is free (`IdentityMaps`).
+
+`RelabelRefused`: mapping a not-yet-mapped pfn to a slot that is not its home. The game computes a resource's GPU address from the PFN, and moving a pfn's home makes the resource read another page silently.
+
+`XMemAllocatePhysicalPages(n)` takes all n pages from one reservation when they fit (a reservation that never supplied goes first), then per page, then from the free pool. A reservation whose pfns were all freed becomes a candidate again (`EverSupplied` stays, `SuppliedPages` is zeroed).
+
+## Mappable reservations outside the arena
+
+The game reserves `XMemVirtualAlloc(NULL, 6538919936, MEM_64K_PAGES|MEM_RESERVE, 0x23)`, which is 6.09 GiB, exactly 99,776 pages of 64 KiB, with `MEM_MAPPABLE`, then calls `XMemMapPhysicalPages(va, 99776)` with a token from `XMemAllocatePhysicalPages` (root 1). The kit used to answer `map refused: reservation outside the reserve` because `kit_map_one` can only alias a slot inside the kit arena.
+
+Wine 11.21 facts, host probe with no game: `MEM_REPLACE_PLACEHOLDER` fails on a placeholder produced by a split (`VirtualAlloc2` gives `ERROR_INVALID_ADDRESS` 487, `VirtualAlloc` gives `ERROR_INVALID_PARAMETER` 87), while `VirtualFree(mid, MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)` succeeds. What works: release the whole placeholder, then `VirtualAlloc2(RESERVE|COMMIT)` on the run range, then `VirtualAlloc2(RESERVE_PLACEHOLDER)` for head and tail in 0.1 ms. Writing 6.1 GiB (memset) takes 3.7 s and is real private memory (~6 GB).
+
+Implementation: `kit_map_run_outside(span, page, count, page_array)` validates every pfn (none may be mapped already), saves the old VA contents into `Store`, runs `kit_commit_run_in_placeholder` once per run, then `kit_fill_outside` per page (copy `Store` or zero, `Home`, `MapCount`). Unmap outside the arena is `kit_store_page_outside`: contents go to `Store` and the VA stays committed, because the kit does not turn it back into a placeholder. Log lines are `virtual map <va> <pages>` and `virtual map failed at page`. Honest limit: `XMemMapPhysicalPagesScatter` outside the arena maps one page per step, so it is correct but slow for a big run.
+
+The first two measured runs on this path (xmem `339aee28` / `d199b3a3`) stopped without `int3` and without a `virtual map` line: the process was killed by SIGTERM (`exit=143`), the `heavy` default `--mem 8G --swap 0` cgroup OOM, while the game committed 6.1 GiB of private memory. Not a shim failure. A run with `--mem 14G` waits for the box (avail > 20 GB, at most one other job).
