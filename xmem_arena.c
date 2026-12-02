@@ -5,7 +5,7 @@ CRITICAL_SECTION g_lock;
 HANDLE g_heap;
 XMEM_ALLOCATION_HOOKS *g_hooks;
 BOOL g_lock_ready;
-KIT_VIRTUAL_ALLOC2 g_virtual_alloc2;
+static KIT_VIRTUAL_ALLOC2 g_virtual_alloc2;
 KIT_ROOT g_root[KIT_ROOTS];
 ULONG g_root_count;
 ULONG_PTR g_total_pages;
@@ -57,7 +57,7 @@ VOID kit_report_failure(const char *what, DWORD error) {
   SetLastError(saved);
 }
 
-VOID kit_trace_alloc(DWORD kind, PVOID base, SIZE_T size, DWORD allocation_type, ULONGLONG flags, PVOID result) {
+static VOID kit_trace_alloc(DWORD kind, PVOID base, SIZE_T size, DWORD allocation_type, ULONGLONG flags, PVOID result) {
   char line[240];
   DWORD err = result ? 0UL : GetLastError();
   _snprintf(line, sizeof line - 1, "[xmem_kit] t%d base=%p size=%llu at=%08lx flags=%llx -> %p err=%lu", (unsigned)kind, base,
@@ -133,7 +133,7 @@ VOID kit_resolve_title_hooks(void) {
   g_hooks = (XMEM_ALLOCATION_HOOKS *)GetProcAddress(exe, "__XMemAllocationHooks__");
 }
 
-SIZE_T kit_desired_bytes(const char *name, ULONGLONG def) {
+static SIZE_T kit_desired_bytes(const char *name, ULONGLONG def) {
   ULONGLONG want = def;
   char buf[48];
   DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
@@ -146,7 +146,7 @@ SIZE_T kit_desired_bytes(const char *name, ULONGLONG def) {
   return (SIZE_T)(want & ~((ULONGLONG)KIT_2MB - 1));
 }
 
-VOID kit_note_region(const char *tag, PUCHAR at, SIZE_T bytes) {
+static VOID kit_note_region(const char *tag, PUCHAR at, SIZE_T bytes) {
   char name[MAX_PATH];
   char line[320];
   HMODULE mod = NULL;
@@ -188,7 +188,7 @@ void kit_note_free_low(const char *tag) {
   kit_note("low4g used regions", (ULONGLONG)used, (ULONGLONG)runs);
 }
 
-BOOL kit_reserve_root(ULONG root, SIZE_T bytes, PVOID highest) {
+static BOOL kit_reserve_root(ULONG root, SIZE_T bytes, PVOID highest) {
   KIT_ROOT *r = &g_root[root];
   MEM_ADDRESS_REQUIREMENTS req;
   PUCHAR base;
@@ -303,17 +303,17 @@ KIT_SPAN *kit_span_find(PUCHAR at) {
   return NULL;
 }
 
-VOID kit_span_drop(ULONG index) {
+static VOID kit_span_drop(ULONG index) {
   g_spans[index] = g_spans[g_span_count - 1];
   g_span_count--;
 }
 
-BOOL kit_span_is_live(const KIT_SPAN *s) {
+static BOOL kit_span_is_live(const KIT_SPAN *s) {
   MEMORY_BASIC_INFORMATION mbi;
   return VirtualQuery(s->Base, &mbi, sizeof mbi) && mbi.State != MEM_FREE;
 }
 
-KIT_SPAN *kit_span_add(PUCHAR base, SIZE_T size, ULONG xbox_protection, BOOL mappable) {
+static KIT_SPAN *kit_span_add(PUCHAR base, SIZE_T size, ULONG xbox_protection, BOOL mappable) {
   ULONG i;
   KIT_SPAN *s;
   if (g_span_count >= KIT_MAX_SPANS) {
@@ -400,7 +400,7 @@ BOOL kit_placeholder_at(PUCHAR at, SIZE_T size) {
   return TRUE;
 }
 
-BOOL kit_address_requirements(ULONGLONG xmem_flags, DWORD allocation_type, MEM_ADDRESS_REQUIREMENTS *req) {
+static BOOL kit_address_requirements(ULONGLONG xmem_flags, DWORD allocation_type, MEM_ADDRESS_REQUIREMENTS *req) {
   ULONGLONG bits = (xmem_flags >> 12) & 7;
   BOOL low = (xmem_flags & XMEM_ADDRESS_32BIT_FLAG) != 0;
   SIZE_T alignment = 0;
@@ -418,7 +418,7 @@ BOOL kit_address_requirements(ULONGLONG xmem_flags, DWORD allocation_type, MEM_A
   return TRUE;
 }
 
-ULONG kit_host_protection(DWORD xbox_protection) {
+static ULONG kit_host_protection(DWORD xbox_protection) {
   return (ULONG)xbox_protection & XMEM_HOST_PROTECTION_MASK;
 }
 
@@ -432,7 +432,7 @@ PVOID kit_virtual_alloc2(PVOID base, SIZE_T size, DWORD allocation_type, DWORD p
   return g_virtual_alloc2(g_process, base, size, allocation_type, protection, &param, 1);
 }
 
-PVOID kit_replace_placeholder_piece(PUCHAR at, SIZE_T size, BOOL commit, ULONG protection) {
+static PVOID kit_replace_placeholder_piece(PUCHAR at, SIZE_T size, BOOL commit, ULONG protection) {
   MEMORY_BASIC_INFORMATION head;
   SIZE_T covered = 0;
   if (!kit_placeholder_at(at, size)) {
@@ -470,7 +470,7 @@ PVOID kit_replace_placeholder_piece(PUCHAR at, SIZE_T size, BOOL commit, ULONG p
   return at;
 }
 
-PVOID kit_reserve_in_root(KIT_ROOT *r, SIZE_T size, DWORD allocation_type) {
+static PVOID kit_reserve_in_root(KIT_ROOT *r, SIZE_T size, DWORD allocation_type) {
   SIZE_T pages = size >> KIT_PAGE_SHIFT;
   SIZE_T align = ((allocation_type & XMEM_MEM_64K_PAGES) == XMEM_MEM_2MB_PAGES) ? (KIT_CLUSTER_PAGES) : 1;
   ULONG_PTR c, run, i, step = align > 1 ? KIT_CLUSTER_PAGES : 1;
@@ -503,7 +503,7 @@ PVOID kit_reserve_in_root(KIT_ROOT *r, SIZE_T size, DWORD allocation_type) {
   return NULL;
 }
 
-PVOID kit_reserve_placeholder(PVOID base, SIZE_T size, ULONGLONG xmem_flags, DWORD allocation_type) {
+static PVOID kit_reserve_placeholder(PVOID base, SIZE_T size, ULONGLONG xmem_flags, DWORD allocation_type) {
   MEM_ADDRESS_REQUIREMENTS req;
   BOOL constrained = FALSE;
   PVOID at = NULL;
@@ -539,7 +539,7 @@ PVOID kit_reserve_placeholder(PVOID base, SIZE_T size, ULONGLONG xmem_flags, DWO
   return at;
 }
 
-PVOID kit_virtual_alloc(PVOID base_address, SIZE_T size, DWORD allocation_type, ULONGLONG xmem_flags, DWORD page_protection) {
+static PVOID kit_virtual_alloc(PVOID base_address, SIZE_T size, DWORD allocation_type, ULONGLONG xmem_flags, DWORD page_protection) {
   PUCHAR base = (PUCHAR)base_address;
   BOOL commit = (allocation_type & XMEM_MEM_COMMIT) != 0;
   BOOL reserve = (allocation_type & XMEM_MEM_RESERVE) != 0;

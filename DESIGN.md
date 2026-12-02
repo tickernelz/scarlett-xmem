@@ -325,7 +325,7 @@ xmem.dll is built from one file per responsibility. No file owns behaviour that 
 The split is a move: every function body is the pre-split body line for line. Only linkage changed (a helper that crosses a
 file boundary is no longer static) and the adopt types moved to the header. Evidence: the concatenation of the five files
 equals the old xmem_kit.c body apart from those declarations, the export name table and ordinals are unchanged, and the CPU
-test passes with the same check count (85 default, 105 mirror and eager, 181 adaptive).
+test passes with the same check count (85 default, 89 mirror and eager, 181 adaptive; 105 with the 6,720-page bench).
 
 File-size budget: `tools/check-file-size.sh` fails a tracked file above 2000 lines unless it is listed in `.filesize-allow`,
 and warns above the 1000-line target. CI runs it plus a negative control: 2100 lines fails, 1100 lines warns, and an

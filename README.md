@@ -32,8 +32,8 @@ activation with Base == AllocationBase in one MEM_COMMIT PAGE_READWRITE region, 
 with the page contents following the pfn, scatter mapping, the default alias refusal, adopt, release and re-adopt including
 the table-full negative control and growth past eight slots, the release watcher, stats and copy counters, and the budget
 guard (off case in-process, then over-budget, under-budget and alternating child processes; only the violating child exits 77,
-with exactly one line). XMEM_KIT_ALIAS=mirror or eager adds the mirror checks (105 checks); adaptive adds three window
-scenarios (181 checks).
+with exactly one line). XMEM_KIT_ALIAS=mirror or eager adds the mirror checks (89 checks; 105 with XMEM_KIT_BENCH_PAGES=6720 and
+XMEM_KIT_ARENA_MB=1536); adaptive adds three window scenarios (181 checks).
 
 CI runs `tools/check-file-size.sh`: a tracked file above 2000 lines fails unless it is listed in `.filesize-allow`, and a
 file above the 1000-line target warns. Source layout: DESIGN.md section 16.
