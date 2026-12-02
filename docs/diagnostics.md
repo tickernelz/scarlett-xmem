@@ -4,7 +4,7 @@
 
 Diagnostic counters: Maps, Fills, Unmaps, AliasRefused, OutsideArena, PagesFromReserve, PagesFromPool, WindowsActivated, IdentityMaps, AliasMirrors, AliasSyncs, AliasLazyArms, AliasLazyFaults. `AliasLazyArms` counts mirror pages armed without a copy and `AliasLazyFaults` the pages filled on the first fault; `xmem_kit_copy_bytes(&u64)` reports the 64 KiB copies done so far. `XMEM_KIT_TRACE=1` enables the reservation-selection debug line.
 
-V2 probe result (3 runs, xmem.dll `a1eba7e8`): `v2_base` Aliased 9/9 control pass; `v2_identity.1` Aliased 3/3; Q4 1 GiB Aliased 9/9; dual-VA refused err 50 9/9; stderr import-failure 0.
+The second arena probe (3 runs, xmem.dll `a1eba7e8`): `v2_base` Aliased 9/9 control pass; `v2_identity.1` Aliased 3/3; Q4 1 GiB Aliased 9/9; dual-VA refused err 50 9/9; stderr import-failure 0.
 
 ## Budget guard
 
