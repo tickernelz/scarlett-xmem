@@ -1,0 +1,194 @@
+#include "xmem_internal.h"
+
+static KIT_ALIAS_WINDOW *kit_alias_window(KIT_ROOT *r, ULONG_PTR window) {
+  if (!r->AliasWindow || window >= r->WindowCount) return NULL;
+  return &r->AliasWindow[window];
+}
+
+BOOL kit_alias_slot_lazy(KIT_ROOT *r, ULONG_PTR window) {
+  KIT_ALIAS_WINDOW *aw;
+  if (!g_alias_lazy) return FALSE;
+  if (!g_alias_adaptive) return TRUE;
+  aw = kit_alias_window(r, window);
+  return !aw || aw->Mode == KIT_ALIAS_MODE_LAZY;
+}
+
+static VOID kit_alias_evaluate_window(KIT_ROOT *r, ULONG_PTR window) {
+  KIT_ALIAS_WINDOW *aw = kit_alias_window(r, window);
+  UINT32 permille;
+  if (!aw) return;
+  if (aw->Mode == KIT_ALIAS_MODE_EAGER) {
+    if (aw->EagerRetired < KIT_ADAPT_REPROBE_PAGES) return;
+    aw->Mode = KIT_ALIAS_MODE_LAZY;
+    kit_note("alias window lazy, reprobe after pages", (ULONGLONG)window, (ULONGLONG)aw->EagerRetired);
+    aw->Armed = 0;
+    aw->Filled = 0;
+    aw->EagerRetired = 0;
+    return;
+  }
+  if (aw->Armed < KIT_ADAPT_MIN_PAGES) return;
+  permille = (UINT32)(((UINT64)aw->Filled * 1000) / aw->Armed);
+  if (permille >= KIT_ADAPT_EAGER_PERMILLE) {
+    aw->Mode = KIT_ALIAS_MODE_EAGER;
+    kit_note("alias window eager, filled permille", (ULONGLONG)window, (ULONGLONG)permille);
+  }
+  aw->Armed = 0;
+  aw->Filled = 0;
+}
+
+VOID kit_alias_evaluate(VOID) {
+  ULONG i;
+  ULONG_PTR w;
+  if (!g_alias_adaptive) return;
+  for (i = 0; i < g_root_count; i++)
+    for (w = 0; w < g_root[i].WindowCount; w++) kit_alias_evaluate_window(&g_root[i], w);
+}
+
+BOOL kit_alias_write_back(KIT_ROOT *r, ULONG_PTR slot) {
+  PUCHAR va = r->Base + (slot << KIT_PAGE_SHIFT);
+  ULONG_PTR pfn = r->SlotPfn[slot];
+  KIT_ROOT *owner = kit_root_of_pfn(pfn);
+  ULONG_PTR i = kit_pfn_index(pfn);
+  MEMORY_BASIC_INFORMATION mbi;
+  DWORD old = 0;
+  if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) return TRUE;
+  if (!VirtualQuery(va, &mbi, sizeof mbi)) {
+    kit_report_failure("alias write back: query", GetLastError());
+    return FALSE;
+  }
+  if (mbi.Protect == PAGE_READONLY) return TRUE;
+  if (owner->Home[i] && owner->Home[i] != (ULONG_PTR)va) {
+    memcpy((PVOID)owner->Home[i], va, (SIZE_T)KIT_PAGE);
+    kit_count_copy();
+  } else {
+    if (!owner->Store[i]) owner->Store[i] = (PUCHAR)HeapAlloc(g_heap, 0, (SIZE_T)KIT_PAGE);
+    if (!owner->Store[i]) {
+      kit_report_failure("alias write back: store", ERROR_NOT_ENOUGH_MEMORY);
+      return FALSE;
+    }
+    memcpy(owner->Store[i], va, (SIZE_T)KIT_PAGE);
+    kit_count_copy();
+    owner->HasData[i] = 1;
+  }
+  if (!VirtualProtect(va, (SIZE_T)KIT_PAGE, PAGE_READONLY, &old)) {
+    kit_report_failure("alias write back: re-arm", GetLastError());
+    return FALSE;
+  }
+  g_stats.AliasSyncs++;
+  return TRUE;
+}
+
+BOOL kit_alias_guard(PUCHAR page) {
+  DWORD old = 0;
+  if (!VirtualProtect(page, (SIZE_T)KIT_PAGE, PAGE_NOACCESS, &old)) {
+    kit_report_failure("alias: guard", GetLastError());
+    return FALSE;
+  }
+  g_stats.AliasLazyArms++;
+  return TRUE;
+}
+
+BOOL kit_alias_fill(PUCHAR page, KIT_ROOT *owner, ULONG_PTR i) {
+  PUCHAR src = owner->Home[i] ? (PUCHAR)owner->Home[i] : owner->Store[i];
+  DWORD old = 0;
+  if (!VirtualProtect(page, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) {
+    kit_report_failure("alias: fill access", GetLastError());
+    return FALSE;
+  }
+  if (src && src != page) { memcpy(page, src, (SIZE_T)KIT_PAGE); kit_count_copy(); }
+  else if (!src) RtlZeroMemory(page, (SIZE_T)KIT_PAGE);
+  g_stats.Fills++;
+  if (!VirtualProtect(page, (SIZE_T)KIT_PAGE, PAGE_READONLY, &old)) {
+    kit_report_failure("alias: write watch", GetLastError());
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static BOOL kit_alias_lazy_fill(KIT_ROOT *r, ULONG_PTR slot) {
+  PUCHAR va = r->Base + (slot << KIT_PAGE_SHIFT);
+  KIT_ROOT *owner = kit_root_of_pfn(r->SlotPfn[slot]);
+  ULONG_PTR i = kit_pfn_index(r->SlotPfn[slot]);
+  DWORD old = 0;
+  if (!VirtualProtect(va, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return FALSE;
+  if (!kit_alias_fill(va, owner, i)) return FALSE;
+  r->SlotLazy[slot] = KIT_SLOT_LAZY_FILLED;
+  g_stats.AliasLazyFaults++;
+  kit_note_alias_summary("lazy fault");
+  return TRUE;
+}
+
+
+LONG CALLBACK kit_alias_veh(EXCEPTION_POINTERS *info) {
+  EXCEPTION_RECORD *rec;
+  ULONG_PTR at, page_at;
+  ULONG i;
+  DWORD old = 0;
+  if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+  rec = info->ExceptionRecord;
+  if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+  if (rec->ExceptionInformation[0] > 1) return EXCEPTION_CONTINUE_SEARCH;
+  at = rec->ExceptionInformation[1];
+  page_at = at & ~(ULONG_PTR)(KIT_PAGE - 1);
+  for (i = 0; i < g_root_count; i++) {
+    KIT_ROOT *r = &g_root[i];
+    ULONG_PTR slot;
+    if (page_at < (ULONG_PTR)r->Base || page_at >= (ULONG_PTR)r->Base + r->Size) continue;
+    slot = kit_slot_of(r, (PUCHAR)page_at);
+    if (!r->SlotAlias || !r->SlotAlias[slot]) return EXCEPTION_CONTINUE_SEARCH;
+    if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
+      if (!kit_alias_lazy_fill(r, slot)) return EXCEPTION_CONTINUE_SEARCH;
+      if (rec->ExceptionInformation[0] != 0 && !VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (!VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+BOOL kit_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {
+  PUCHAR va = r->Base + (slot << KIT_PAGE_SHIFT);
+  ULONG_PTR pfn = r->SlotPfn[slot];
+  KIT_ROOT *owner = kit_root_of_pfn(pfn);
+  ULONG_PTR i;
+  if (r->SlotState[slot] != KIT_SLOT_MAPPED) return TRUE;
+  i = kit_pfn_index(pfn);
+  if (r->SlotAlias[slot]) {
+    ULONG_PTR window = kit_window_of_slot(r, slot);
+    UCHAR lazy = r->SlotLazy[slot];
+    KIT_ALIAS_WINDOW *aw;
+    if (!kit_alias_write_back(r, slot)) return FALSE;
+    aw = kit_alias_window(r, window);
+    if (aw) {
+      if (lazy) {
+        aw->Armed++;
+        if (lazy == KIT_SLOT_LAZY_FILLED) aw->Filled++;
+      } else {
+        aw->EagerRetired++;
+      }
+    }
+    r->SlotAlias[slot] = 0;
+    r->SlotLazy[slot] = 0;
+    if (owner->MapCount[i]) owner->MapCount[i]--;
+    if (!owner->MapCount[i]) owner->Home[i] = 0;
+    r->SlotPfn[slot] = 0;
+    r->SlotState[slot] = KIT_SLOT_RESERVED;
+    g_stats.Unmaps++;
+    return TRUE;
+  }
+  if (!owner->Store[i]) owner->Store[i] = (PUCHAR)HeapAlloc(g_heap, 0, (SIZE_T)KIT_PAGE);
+  if (!owner->Store[i]) {
+    kit_report_failure("unmap: store", ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+  }
+  memcpy(owner->Store[i], va, (SIZE_T)KIT_PAGE);
+  kit_count_copy();
+  owner->HasData[i] = 1;
+  if (owner->MapCount[i]) owner->MapCount[i]--;
+  owner->Home[i] = 0;
+  r->SlotPfn[slot] = 0;
+  r->SlotState[slot] = KIT_SLOT_RESERVED;
+  g_stats.Unmaps++;
+  return TRUE;
+}

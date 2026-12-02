@@ -33,6 +33,19 @@ jobs:
             | grep -v -E '^\+[[:space:]]*#!' \
             | grep -v -E '^\+[[:space:]]*#[[:space:]]*(include|if|ifdef|ifndef|else|elif|endif|define|undef|pragma|error|line)([^A-Za-z0-9_]|$)' || true)
           [ -z "$added" ] || { echo "$added"; exit 1; }
+      - name: File size budget
+        run: bash tools/check-file-size.sh
+      - name: File size budget negative control
+        run: |
+          tmp=$(mktemp -d)
+          seq 1 2100 > "$tmp/big.c"
+          if bash tools/check-file-size.sh --allow "$tmp/missing" "$tmp/big.c" >/dev/null; then echo 'negative control: a 2100-line file must fail'; exit 1; fi
+          seq 1 1100 > "$tmp/warn.c"
+          out=$(bash tools/check-file-size.sh --allow "$tmp/missing" "$tmp/warn.c") || { echo 'a 1100-line file must only warn'; exit 1; }
+          printf '%s\n' "$out" | grep -q '^WARN' || { echo 'the 1100-line file produced no warning'; exit 1; }
+          cp "$tmp/big.c" "$tmp/ok.c"
+          printf '%s\n' "$tmp/ok.c" > "$tmp/allow"
+          bash tools/check-file-size.sh --allow "$tmp/allow" "$tmp/ok.c" >/dev/null || { echo 'an allow-listed 2100-line file must pass'; exit 1; }
       - name: Install mingw-w64 and wine
         run: |
           timeout 600 sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update

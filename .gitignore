@@ -2,6 +2,7 @@
 *.dll
 *.a
 build.log
+.test-prefix/
 exports.txt
 imports.txt
 file.txt
