@@ -163,10 +163,18 @@ BOOL kit_alias_touches(PVOID at, SIZE_T bytes) {
   return FALSE;
 }
 
-static VOID kit_alias_open_run(ULONG_PTR from, ULONG_PTR to) {
+static ULONG_PTR kit_alias_open_run(KIT_ROOT *r, ULONG_PTR from, ULONG_PTR to) {
   DWORD old = 0;
-  if (from && to > from && !VirtualProtect((PVOID)from, (SIZE_T)(to - from), PAGE_READWRITE, &old))
-    kit_report_failure("alias: open pages for a read", GetLastError());
+  ULONG_PTR page;
+  if (!from || to <= from) return 0;
+  if (VirtualProtect((PVOID)from, (SIZE_T)(to - from), PAGE_READWRITE, &old)) return (to - from) >> KIT_PAGE_SHIFT;
+  kit_report_failure("alias: open pages for a read", GetLastError());
+  for (page = from; page < to; page += KIT_PAGE) {
+    ULONG_PTR slot = kit_slot_of(r, (PUCHAR)page);
+    r->SlotAlias[slot] = KIT_ALIAS_WATCHED;
+    if (r->SlotLazy[slot] == KIT_SLOT_LAZY_PENDING) r->SlotLazy[slot] = KIT_SLOT_LAZY_ARMED;
+  }
+  return 0;
 }
 
 ULONG_PTR kit_alias_prepare_write(PVOID at, SIZE_T bytes, BOOL skip_covered) {
@@ -179,29 +187,35 @@ ULONG_PTR kit_alias_prepare_write(PVOID at, SIZE_T bytes, BOOL skip_covered) {
     KIT_ROOT *r = &g_root[i];
     ULONG_PTR lo = (ULONG_PTR)r->Base;
     ULONG_PTR hi = lo + r->Size;
-    ULONG_PTR page, run = 0;
+    ULONG_PTR page, run = 0, run_limit = 0;
     if (!r->SlotAlias || end <= lo || begin >= hi) continue;
     for (page = begin < lo ? lo : begin; page < end && page < hi; page += KIT_PAGE) {
       ULONG_PTR slot = kit_slot_of(r, (PUCHAR)page);
       if (r->SlotAlias[slot] != KIT_ALIAS_WATCHED) {
-        kit_alias_open_run(run, page);
+        opened += kit_alias_open_run(r, run, page);
         run = 0;
         continue;
+      }
+      if (run && page >= run_limit) {
+        opened += kit_alias_open_run(r, run, page);
+        run = 0;
       }
       if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
         if (skip_covered && page >= (ULONG_PTR)at && page + KIT_PAGE <= end) {
           r->SlotLazy[slot] = KIT_SLOT_LAZY_PENDING;
         } else if (!kit_alias_lazy_fill(r, slot)) {
-          kit_alias_open_run(run, page);
+          opened += kit_alias_open_run(r, run, page);
           run = 0;
           continue;
         }
       }
       r->SlotAlias[slot] = KIT_ALIAS_OPEN;
-      opened++;
-      if (!run) run = page;
+      if (!run) {
+        run = page;
+        run_limit = lo + (kit_window_of_slot(r, slot) + 1) * r->WindowBytes;
+      }
     }
-    kit_alias_open_run(run, page < hi ? page : hi);
+    opened += kit_alias_open_run(r, run, page < hi ? page : hi);
   }
   return opened;
 }
