@@ -315,7 +315,7 @@ xmem.dll is built from one file per responsibility. No file owns behaviour that 
 
 | file | lines | owns |
 | --- | --- | --- |
-| xmem_internal.h | 333 | shared constants, types, global state, prototypes |
+| xmem_internal.h | 276 | shared constants, types, global state, prototypes |
 | xmem_arena.c | 659 | global state, debug lines, budget config, arena reservations, spans, window activation, placeholder replace, XMemVirtualAlloc |
 | xmem_pages.c | 488 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter |
 | xmem_alias.c | 194 | lazy and eager mirror, write watch, VEH, alias flush bookkeeping |
