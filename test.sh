@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 cd "$(dirname "$0")"
-prefix="${XMEM_TEST_PREFIX:-${XMEM_TEST_PREFIX_DIR:-/tmp/xmem_kit_test_prefix}}"
+prefix="${XMEM_TEST_PREFIX:-${XMEM_TEST_PREFIX_DIR:-$PWD/.test-prefix}}"
 mkdir -p "$prefix"
 export WINEPREFIX="$prefix/wine" WINEDEBUG=-all WINEDLLOVERRIDES="winedbg.exe=d"
 export XMEM_KIT_ARENA_MB="${XMEM_KIT_ARENA_MB:-64}"
