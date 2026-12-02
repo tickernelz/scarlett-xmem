@@ -24,10 +24,15 @@ bash build.sh && bash build.sh
 bash test.sh
 bash tools/check-file-size.sh
 python3 tools/check-comments.py
-git grep -inE 'zha[-_]?[0-9]{3,}'
+bash tools/check-task-ids.sh .
+awk '/\[Ordinal\/Name Pointer\] Table/{f=1;next} f && /\+base\[/{print $NF}' exports.txt > /tmp/xmem-exports
+sed -n 's/^[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$/\1/p' xmem_kit.def > /tmp/xmem-declared
+LC_ALL=C sort -c /tmp/xmem-exports
+LC_ALL=C sort -c /tmp/xmem-declared
+diff /tmp/xmem-declared /tmp/xmem-exports
 ```
 
-`check-file-size.sh` fails a tracked file above 2000 lines unless it is listed in `.filesize-allow`, and warns above the 1000-line target. `check-comments.py` must end with `0 findings`. The task-id grep must print nothing; it exits 1 when the tree is clean.
+`check-file-size.sh` fails a tracked file above 2000 lines unless it is listed in `.filesize-allow`, and warns above the 1000-line target. `check-comments.py` must end with `0 findings`. `check-task-ids.sh` must print nothing and exit 0.
 
 ## Evidence in a pull request
 

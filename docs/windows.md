@@ -4,7 +4,7 @@ A window is a slice of a reservation: the whole low reservation for a low-reserv
 
 A window is committed whole when `XMemMapPhysicalPages` first touches it: `VirtualAlloc2 MEM_COMMIT` on the window, after every child placeholder inside it is released. The result is one `MEM_PRIVATE PAGE_READWRITE` region with `Base == AllocationBase`.
 
-A commit at init is not allowed. The game places its real placeholder reservations after the device is created, and on an already-committed area it exits immediately (measured at 00:47:54; DESIGN.md section 6). `xmem_kit_window_of(address)` is TRUE only for an active window.
+A commit at init is not allowed. The game places its real placeholder reservations after the device is created, and on an already-committed area it exits immediately (measured on 2026-12-01 at 00:47:54; the xmem.dll sha was not recorded for this run; DESIGN.md section 6). `xmem_kit_window_of(address)` is TRUE only for an active window.
 
 Requests larger than the arena:
 
@@ -26,6 +26,6 @@ Release: the kit patches the title exe's import of `VirtualFree` once at init (l
 
 An adopted `KIT_WINDOW` has `Base == AllocationBase`, `Size == region_size` (or the slice size) and `Index == KIT_ROOTS + slot`: one index contract, so `xmem_kit_window_at` and `xmem_kit_window_of` return the same `Index`, and the log `[xmem_kit] window adopted ... index=` prints it. `xmem_kit_window_at/count/of` walk `g_root[]` first, then the adopted table, so existing users keep their behaviour.
 
-Re-measured arena probe for the adopt build (three runs of three reps, `hashes-arena-final-162e868f.txt`, xmem `162e868f...3d2`): `aliased=3 refused=3 other=0 exit=0` on every run, `match=pre=4 post=4` on 9/9 windows, `control=pass` 9/9, dual-VA `refused` 9/9, identical line for line to the earlier reference `hashes-arena-final.txt` (`e31195f0`). Adopt does not change the arena probe result.
+Re-measured arena probe for the adopt build (three runs of three reps, xmem.dll `162e868f...3d2`): `aliased=3 refused=3 other=0 exit=0` on every run, `match=pre=4 post=4` on 9/9 windows, `control=pass` 9/9, dual-VA `refused` 9/9, identical line for line to the earlier reference (`e31195f0`). Adopt does not change the arena probe result.
 
 Limits that are not xmem's: the `OpenExistingHeapFromAddress` heap in vkd3d-proton for an adopted window has `type=4 (CUSTOM) flags=0xe1`, which is cross-adapter, so the resource must carry `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER`, and only buffers are accepted. A 2D texture gets `E_INVALIDARG` at every offset, format and layout (measured by the graphics heap probe, recorded with the graphics evidence). The GPU reading an adopted window is proven for buffers (`gpu_alias=1`; the UMA gate passes for window 2).

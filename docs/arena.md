@@ -7,7 +7,7 @@ At init the DLL creates two virtual reservations. Each is a placeholder region (
 
 `XMEM_KIT_LOW_MB` and `XMEM_KIT_RESERVE_MB` change the sizes, rounded down to 2 MiB.
 
-Measured heap limit, 4096 MiB: vkd3d-proton rejects `4294967296 exceeds maxMemoryAllocationSize of 4294967292` and then falls back silently (`V2-4096-p1.txt`, kept with the arena-probe review).
+Measured heap limit, 4096 MiB: vkd3d-proton rejects `4294967296 exceeds maxMemoryAllocationSize of 4294967292` and then falls back silently (recorded in the arena-probe review).
 
 ## A released reservation leaves a hole
 
