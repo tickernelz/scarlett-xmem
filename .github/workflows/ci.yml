@@ -33,6 +33,10 @@ jobs:
             | grep -v -E '^\+[[:space:]]*#!' \
             | grep -v -E '^\+[[:space:]]*#[[:space:]]*(include|if|ifdef|ifndef|else|elif|endif|define|undef|pragma|error|line)([^A-Za-z0-9_]|$)' || true)
           [ -z "$added" ] || { echo "$added"; exit 1; }
+      - name: No bloated comments or docstrings
+        run: |
+          python3 tools/check-comments.py
+          python3 tools/test_check_comments.py
       - name: No task ids in the tree
         run: |
           hits=$(git grep -inE 'zha[-_]?[0-9]{3,}' || true)
