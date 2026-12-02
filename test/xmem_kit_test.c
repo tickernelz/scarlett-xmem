@@ -251,6 +251,30 @@ int main(int argc, char **argv) {
     kfd(pl, 0xF0814000ULL);
     kfd(pb, 0xF0814000ULL);
     CHECK(kad(0x1000000000ULL, 0xF0814000ULL) == NULL, "physical: a block beyond the arena is refused with NULL");
+    {
+      ULONG_PTR cap = 600000, got = 0, n;
+      ULONG_PTR *pool = (ULONG_PTR *)malloc(cap * sizeof *pool);
+      CHECK(pool != NULL, "physical: pool array for the exhaustion run");
+      while (got + 32 <= cap) {
+        n = (cap - got) & ~(ULONG_PTR)31;
+        if (!app(0x20000000ULL, &n, pool + got) || n == 0) break;
+        got += n;
+      }
+      while (got < cap) {
+        n = cap - got;
+        if (!app(0, &n, pool + got) || n == 0) break;
+        got += n;
+      }
+      printf("     pool exhausted with %llu pages taken\n", (unsigned long long)got);
+      CHECK(got > 0, "physical: pool pages taken for exhaustion");
+      pb = (PUCHAR)kad(0x60000, 0xF0814000ULL);
+      CHECK(pb == NULL, "physical: allocation with the page pool exhausted returns NULL");
+      CHECK(fpp(got, pool), "physical: exhausted pool freed");
+      pb = (PUCHAR)kad(0x60000, 0xF0814000ULL);
+      CHECK(pb != NULL, "physical: the same block succeeds once the pool is freed");
+      if (pb) kfd(pb, 0xF0814000ULL);
+      free(pool);
+    }
   }
   {
     ULONG_PTR big[65536], nb = 32753, nb2 = 44113, big2[65536];

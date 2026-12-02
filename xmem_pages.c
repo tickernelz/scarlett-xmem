@@ -200,10 +200,11 @@ static KIT_PHYS_ALLOC *g_phys_allocs;
 static ULONG g_phys_alloc_count;
 static ULONG g_phys_alloc_cap;
 
-static BOOL kit_phys_find_run(KIT_ROOT *r, ULONG_PTR pages, ULONG_PTR align_pages, ULONG_PTR *slot_out) {
+static BOOL kit_phys_find_run(KIT_ROOT *r, ULONG_PTR pages, SIZE_T min_alignment, ULONG_PTR *slot_out) {
   ULONG_PTR c, run;
   for (c = 0; c + pages <= r->Pages; c++) {
-    if ((c % align_pages) != 0) continue;
+    PUCHAR at = r->Base + (SIZE_T)(c << KIT_PAGE_SHIFT);
+    if (((ULONG_PTR)at & ((ULONG_PTR)min_alignment - 1)) != 0) continue;
     if (!r->WindowActive[kit_window_of_slot(r, c)]) continue;
     if (kit_window_of_slot(r, c) != kit_window_of_slot(r, c + pages - 1)) continue;
     run = 0;
@@ -216,6 +217,25 @@ static BOOL kit_phys_find_run(KIT_ROOT *r, ULONG_PTR pages, ULONG_PTR align_page
     return TRUE;
   }
   return FALSE;
+}
+
+static BOOL kit_phys_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {
+  ULONG_PTR pfn;
+  KIT_ROOT *owner;
+  ULONG_PTR i;
+  if (r->SlotState[slot] != KIT_SLOT_MAPPED) return TRUE;
+  if (r->SlotAlias[slot]) return kit_unmap_slot(r, slot);
+  pfn = r->SlotPfn[slot];
+  owner = kit_root_of_pfn(pfn);
+  i = kit_pfn_index(pfn);
+  if (owner->Home[i] == (ULONG_PTR)(r->Base + (SIZE_T)(slot << KIT_PAGE_SHIFT))) {
+    if (owner->MapCount[i]) owner->MapCount[i]--;
+    owner->Home[i] = 0;
+  }
+  r->SlotPfn[slot] = 0;
+  r->SlotLazy[slot] = 0;
+  g_stats.Unmaps++;
+  return TRUE;
 }
 
 static VOID kit_phys_release_pages(PULONG_PTR pfns, ULONG_PTR count) {
@@ -255,10 +275,9 @@ static BOOL kit_phys_register(PUCHAR va, PULONG_PTR pfns, ULONG_PTR pages, KIT_R
 PVOID kit_phys_alloc(SIZE_T size, SIZE_T alignment) {
   ULONG_PTR pages = (ULONG_PTR)(size >> KIT_PAGE_SHIFT) + (((size & ((SIZE_T)KIT_PAGE - 1)) != 0) ? 1 : 0);
   SIZE_T min_alignment = alignment < (SIZE_T)KIT_PAGE ? (SIZE_T)KIT_PAGE : alignment;
-  ULONG_PTR align_pages = (ULONG_PTR)((min_alignment + KIT_PAGE - 1) / KIT_PAGE);
   PULONG_PTR pfns;
   KIT_ROOT *r = NULL;
-  ULONG_PTR slot = 0, i, mapped = 0;
+  ULONG_PTR slot = 0, i, taken = 0, mapped = 0;
   PUCHAR va;
   ULONG order;
   if (pages == 0) pages = 1;
@@ -276,7 +295,7 @@ PVOID kit_phys_alloc(SIZE_T size, SIZE_T alignment) {
   for (order = 0; order < KIT_ROOTS && !r; order++) {
     KIT_ROOT *cand = &g_root[order == 0 ? KIT_ROOT_BIG : KIT_ROOT_LOW];
     if (!cand->Base || pages > cand->Pages) continue;
-    if (kit_phys_find_run(cand, pages, align_pages, &slot)) r = cand;
+    if (kit_phys_find_run(cand, pages, min_alignment, &slot)) r = cand;
   }
   if (!r) {
     LeaveCriticalSection(&g_lock);
@@ -287,18 +306,17 @@ PVOID kit_phys_alloc(SIZE_T size, SIZE_T alignment) {
   }
   va = r->Base + (SIZE_T)(slot << KIT_PAGE_SHIFT);
   for (i = 0; i < pages; i++) r->SlotState[slot + i] = KIT_SLOT_RESERVED;
-  if (kit_take_free(pages, 1, pfns, r)) {
+  while (taken < pages && kit_take_free(1, 1, pfns + taken, r)) taken++;
+  if (taken == pages) {
     for (i = 0; i < pages; i++) {
       if (!kit_map_one(va + (SIZE_T)(i << KIT_PAGE_SHIFT), pfns[i])) break;
       mapped++;
     }
   }
   if (mapped != pages || !kit_phys_register(va, pfns, pages, r, slot)) {
-    for (i = 0; i < pages; i++) {
-      if (r->SlotState[slot + i] == KIT_SLOT_MAPPED) kit_unmap_slot(r, slot + i);
-      r->SlotState[slot + i] = KIT_SLOT_FREE;
-    }
-    kit_phys_release_pages(pfns, pages);
+    for (i = 0; i < pages; i++) kit_phys_unmap_slot(r, slot + i);
+    for (i = 0; i < pages; i++) r->SlotState[slot + i] = KIT_SLOT_FREE;
+    kit_phys_release_pages(pfns, taken);
     LeaveCriticalSection(&g_lock);
     HeapFree(g_heap, 0, pfns);
     kit_report_failure("XMemAllocDefault: physical allocation failed", ERROR_NOT_ENOUGH_MEMORY);
@@ -323,13 +341,13 @@ BOOL kit_phys_free(PVOID address) {
   }
   a = g_phys_allocs[idx];
   for (i = 0; i < a.Pages; i++) {
-    if (a.Root->SlotState[a.Slot + i] == KIT_SLOT_MAPPED && !kit_unmap_slot(a.Root, a.Slot + i)) {
+    if (!kit_phys_unmap_slot(a.Root, a.Slot + i)) {
       kit_report_failure("XMemFreeDefault: physical page unmap", ERROR_NOT_ENOUGH_MEMORY);
       LeaveCriticalSection(&g_lock);
       return TRUE;
     }
-    a.Root->SlotState[a.Slot + i] = KIT_SLOT_FREE;
   }
+  for (i = 0; i < a.Pages; i++) a.Root->SlotState[a.Slot + i] = KIT_SLOT_FREE;
   kit_phys_release_pages(a.Pfns, a.Pages);
   HeapFree(g_heap, 0, a.Pfns);
   g_phys_allocs[idx] = g_phys_allocs[--g_phys_alloc_count];

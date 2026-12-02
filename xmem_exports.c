@@ -200,9 +200,8 @@ __declspec(dllexport) VOID WINAPI XMemFreeDefault(PVOID address, ULONGLONG attri
   ULONGLONG memory_type = (attributes >> XALLOC_MEMORY_TYPE_SHIFT) & 0xF;
   SIZE_T alignment;
   if (!address) return;
-  if (kit_phys_free(address)) return;
   if (memory_type >= XALLOC_MEMTYPE_PHYSICAL_MIN && memory_type <= XALLOC_MEMTYPE_PHYSICAL_MAX) {
-    kit_report_failure("XMemFreeDefault: address is not an allocated physical block", ERROR_INVALID_ADDRESS);
+    if (!kit_phys_free(address)) kit_report_failure("XMemFreeDefault: address is not an allocated physical block", ERROR_INVALID_ADDRESS);
     return;
   }
   alignment = kit_xalloc_alignment(attributes);
