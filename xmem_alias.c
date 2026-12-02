@@ -118,12 +118,20 @@ static BOOL kit_alias_lazy_fill(KIT_ROOT *r, ULONG_PTR slot) {
   return TRUE;
 }
 
+static BOOL kit_alias_open_page(KIT_ROOT *r, ULONG_PTR slot, ULONG_PTR page_at, BOOL write) {
+  DWORD old = 0;
+  if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
+    if (!kit_alias_lazy_fill(r, slot)) return FALSE;
+    if (!write) return TRUE;
+  }
+  return VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old);
+}
+
 
 LONG CALLBACK kit_alias_veh(EXCEPTION_POINTERS *info) {
   EXCEPTION_RECORD *rec;
   ULONG_PTR at, page_at;
   ULONG i;
-  DWORD old = 0;
   if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
   rec = info->ExceptionRecord;
   if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
@@ -136,15 +144,27 @@ LONG CALLBACK kit_alias_veh(EXCEPTION_POINTERS *info) {
     if (page_at < (ULONG_PTR)r->Base || page_at >= (ULONG_PTR)r->Base + r->Size) continue;
     slot = kit_slot_of(r, (PUCHAR)page_at);
     if (!r->SlotAlias || !r->SlotAlias[slot]) return EXCEPTION_CONTINUE_SEARCH;
-    if (r->SlotLazy[slot] == KIT_SLOT_LAZY_ARMED) {
-      if (!kit_alias_lazy_fill(r, slot)) return EXCEPTION_CONTINUE_SEARCH;
-      if (rec->ExceptionInformation[0] != 0 && !VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
-      return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if (!VirtualProtect((PVOID)page_at, (SIZE_T)KIT_PAGE, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
-    return EXCEPTION_CONTINUE_EXECUTION;
+    return kit_alias_open_page(r, slot, page_at, rec->ExceptionInformation[0] != 0) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
   }
   return EXCEPTION_CONTINUE_SEARCH;
+}
+
+VOID kit_alias_prepare_write(PVOID at, SIZE_T bytes) {
+  ULONG_PTR begin = (ULONG_PTR)at & ~(ULONG_PTR)(KIT_PAGE - 1);
+  ULONG_PTR end = (ULONG_PTR)at + bytes;
+  ULONG i;
+  if (!bytes || end < (ULONG_PTR)at) return;
+  for (i = 0; i < g_root_count; i++) {
+    KIT_ROOT *r = &g_root[i];
+    ULONG_PTR lo = (ULONG_PTR)r->Base;
+    ULONG_PTR hi = lo + r->Size;
+    ULONG_PTR page;
+    if (!r->SlotAlias || end <= lo || begin >= hi) continue;
+    for (page = begin < lo ? lo : begin; page < end && page < hi; page += KIT_PAGE) {
+      ULONG_PTR slot = kit_slot_of(r, (PUCHAR)page);
+      if (r->SlotAlias[slot]) kit_alias_open_page(r, slot, page, TRUE);
+    }
+  }
 }
 
 BOOL kit_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {

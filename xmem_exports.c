@@ -263,6 +263,7 @@ static BOOL kit_initialize(void) {
     kit_note("alias lazy, eager bytes", (ULONGLONG)g_alias_lazy, (ULONGLONG)n);
     if (g_alias_adaptive) kit_note("alias adaptive, eager permille", 1, (ULONGLONG)KIT_ADAPT_EAGER_PERMILLE);
   }
+  if (g_alias_mirror) kit_hook_title_read_file();
   if (g_alias_mirror) AddVectoredExceptionHandler(1, kit_alias_veh);
   if (!kit_bind_arena()) {
     kit_report_failure("arena: physical page APIs fail with ERROR_NOT_SUPPORTED", ERROR_NOT_SUPPORTED);

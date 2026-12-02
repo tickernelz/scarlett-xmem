@@ -315,11 +315,11 @@ xmem.dll is built from one file per responsibility. No file owns behaviour that 
 
 | file | lines | owns |
 | --- | --- | --- |
-| xmem_internal.h | 279 | shared constants, types, global state, prototypes |
+| xmem_internal.h | 282 | shared constants, types, global state, prototypes |
 | xmem_arena.c | 659 | global state, debug lines, budget config, arena reservations, spans, window activation, placeholder replace, XMemVirtualAlloc |
-| xmem_pages.c | 646 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter, physical XMemAllocDefault blocks |
-| xmem_alias.c | 194 | lazy and eager mirror, write watch, VEH, alias flush bookkeeping |
-| xmem_adopt.c | 396 | adopted game reservations, VirtualFree hook, window accessors and their exports |
+| xmem_pages.c | 668 | pfn allocation and free, map and unmap, outside-arena runs, XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter, physical XMemAllocDefault blocks |
+| xmem_alias.c | 214 | lazy and eager mirror, write watch, VEH, opening mirror pages before a kernel write, alias flush bookkeeping |
+| xmem_adopt.c | 427 | adopted game reservations, title import patching (VirtualFree and ReadFile hooks), window accessors and their exports |
 | xmem_exports.c | 325 | stats, transfer and tools stubs, XMemAlloc and XMemFree, XAlloc alignment, DllMain |
 
 The split is a move: every function body is the pre-split body line for line. Only linkage changed (a helper that crosses a
@@ -331,3 +331,25 @@ File-size budget: `tools/check-file-size.sh` fails a tracked file above 2000 lin
 and warns above the 1000-line target. CI runs it plus a negative control: 2100 lines fails, 1100 lines warns, and an
 allow-listed 2100-line file passes.
 
+## 17. File reads into mirror pages (2026-12-03)
+
+A mirror page is PAGE_NOACCESS (lazy) or PAGE_READONLY (filled, write watch) until the VEH opens it. The VEH only sees
+faults raised by user-mode code. A ReadFile into such a page is written by the kernel (pread), which takes no fault the
+VEH can serve: Wine returns STATUS_ACCESS_VIOLATION and ReadFile fails with 998 (ERROR_NOACCESS).
+
+The title hit this on its first boot. Its loader reads `G:\shaders.rpf` with `ReadFile(handle, 0x7FF420000000,
+271044608, &got, &ov)` into 4,136 freshly mapped mirror pages; /proc/<pid>/maps showed the whole range `---p`. The
+title's read loop (game rva 0x140314200) only stops on errors 6, 38 and 87, so 998 became `Sleep(1)` and a retry, about
+780 times a second (117,014 calls in 150 s under WINEDEBUG=+file), and the game stayed on a black loading screen.
+
+Fix: with XMEM_KIT_ALIAS set to mirror, eager or adaptive, DllMain patches the title's ReadFile import, like the
+VirtualFree hook (section 15; both go through one import patcher). Before the real ReadFile the hook opens every mirror
+page the destination covers through `kit_alias_open_page`, the same function the VEH runs for a write fault: a lazy page
+is filled from its canonical page, then the page becomes PAGE_READWRITE (dirty), so flush and the write-back at unmap
+carry the read bytes to the canonical page exactly as they carry a CPU write. A destination outside every root, or a
+slot that is not a mirror, is left alone, so the per-call cost outside the arena is one range compare per root.
+
+Host evidence (`test/xmem_kit_test.c`, mirror block): a 128 KiB file is read with ReadFile into two untouched mirror
+pages, then flushed. Before the hook: `ReadFile into mirror pages -> 0 got=0 error=998` in mirror, eager and adaptive.
+With the hook: `-> 1 got=131072 error=0`, the bytes match the file and the canonical pages hold them after the flush.
+Checks: mirror 108, eager 108, adaptive 200, no alias 99, all passed.

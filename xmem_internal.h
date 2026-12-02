@@ -167,6 +167,7 @@ typedef struct _KIT_STATS {
 #define KIT_STATE_FAILED          (-1)
 
 typedef BOOL (WINAPI *KIT_VIRTUAL_FREE)(PVOID, SIZE_T, DWORD);
+typedef BOOL (WINAPI *KIT_READ_FILE)(HANDLE, PVOID, DWORD, PDWORD, LPOVERLAPPED);
 
 typedef struct _KIT_ADOPTED {
   UINT64 Base;
@@ -252,6 +253,8 @@ __declspec(dllexport) UINT32 WINAPI xmem_kit_window_count(VOID);
 __declspec(dllexport) UINT32 WINAPI xmem_kit_window_adopted_count(VOID);
 __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW *out);
 BOOL kit_hook_title_virtual_free(VOID);
+BOOL kit_hook_title_read_file(VOID);
+VOID kit_alias_prepare_write(PVOID at, SIZE_T bytes);
 __declspec(dllexport) PVOID WINAPI xmem_kit_arena_base(VOID);
 __declspec(dllexport) SIZE_T WINAPI xmem_kit_arena_size(VOID);
 __declspec(dllexport) BOOL WINAPI xmem_kit_is_physical_address(PVOID address);

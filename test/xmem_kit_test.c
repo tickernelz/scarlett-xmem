@@ -213,6 +213,29 @@ int main(int argc, char **argv) {
     printf("     alias arms=%llu lazy faults=%llu\n", (unsigned long long)st.AliasLazyArms, (unsigned long long)st.AliasLazyFaults);
     res2[11] = (UCHAR)~res2[11];
     CHECK(flush() >= 1 && res[11] == res2[11], "mirror: flush writes a dirty mirror page back to the canonical page");
+    {
+      static UCHAR file_bytes[2 * 65536];
+      char dir[MAX_PATH], name[MAX_PATH];
+      HANDLE fh;
+      DWORD wrote = 0, got = 0, err;
+      OVERLAPPED at;
+      BOOL ok;
+      for (k = 0; k < sizeof file_bytes; k++) file_bytes[k] = (UCHAR)(k * 13 + 1);
+      GetTempPathA(sizeof dir, dir);
+      GetTempFileNameA(dir, "xmr", 0, name);
+      fh = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      CHECK(fh != INVALID_HANDLE_VALUE && WriteFile(fh, file_bytes, sizeof file_bytes, &wrote, NULL) && wrote == sizeof file_bytes, "mirror read: temp file written");
+      CHECK(mpp(res2 + PAGE, 2, pfn + 1) == res2 + PAGE, "mirror read: map two untouched mirror pages of mapped pfns");
+      ZeroMemory(&at, sizeof at);
+      ok = ReadFile(fh, res2 + PAGE, sizeof file_bytes, &got, &at);
+      err = ok ? 0 : GetLastError();
+      printf("     ReadFile into mirror pages -> %d got=%lu error=%lu\n", ok, (unsigned long)got, (unsigned long)err);
+      CHECK(ok && got == sizeof file_bytes && memcmp(res2 + PAGE, file_bytes, sizeof file_bytes) == 0, "mirror read: ReadFile into mirror pages lands the file bytes");
+      CHECK(flush() >= 2 && memcmp(res + PAGE, file_bytes, sizeof file_bytes) == 0, "mirror read: flush carries the read bytes to the canonical pages");
+      CloseHandle(fh);
+      DeleteFileA(name);
+      CHECK(mpp(res2 + PAGE, 2, NULL) == res2 + PAGE, "mirror read: unmap the mirror pages");
+    }
     CHECK(mpp(res2, 1, NULL) == res2, "mirror: unmap the second VA");
   }
   { PVOID sva[1]; ULONG_PTR sp[1]; sva[0] = res + 5 * PAGE; sp[0] = 0;
