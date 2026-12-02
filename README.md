@@ -80,4 +80,4 @@ Where help is wanted:
 
 ## `06 / license`
 
-MIT, see [LICENSE](LICENSE). The GDKX headers are not part of this repository.
+No license is granted for this repository; all rights are reserved by the owner.
