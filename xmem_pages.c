@@ -226,14 +226,19 @@ static BOOL kit_phys_unmap_slot(KIT_ROOT *r, ULONG_PTR slot) {
   if (r->SlotState[slot] != KIT_SLOT_MAPPED) return TRUE;
   if (r->SlotAlias[slot]) return kit_unmap_slot(r, slot);
   pfn = r->SlotPfn[slot];
-  owner = kit_root_of_pfn(pfn);
-  i = kit_pfn_index(pfn);
-  if (owner->Home[i] == (ULONG_PTR)(r->Base + (SIZE_T)(slot << KIT_PAGE_SHIFT))) {
-    if (owner->MapCount[i]) owner->MapCount[i]--;
-    owner->Home[i] = 0;
+  if (pfn) {
+    owner = kit_root_of_pfn(pfn);
+    if (owner) {
+      i = kit_pfn_index(pfn);
+      if (owner->Home[i] == (ULONG_PTR)(r->Base + (SIZE_T)(slot << KIT_PAGE_SHIFT))) {
+        if (owner->MapCount[i]) owner->MapCount[i]--;
+        owner->Home[i] = 0;
+      }
+    }
   }
   r->SlotPfn[slot] = 0;
   r->SlotLazy[slot] = 0;
+  r->SlotState[slot] = KIT_SLOT_FREE;
   g_stats.Unmaps++;
   return TRUE;
 }
