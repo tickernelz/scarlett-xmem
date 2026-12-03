@@ -306,6 +306,10 @@ KIT_SPAN *kit_span_find(PUCHAR at) {
 }
 
 static VOID kit_span_drop(ULONG index) {
+  if (g_spans[index].SlotPfn) {
+    HeapFree(g_heap, 0, g_spans[index].SlotPfn);
+    g_spans[index].SlotPfn = NULL;
+  }
   g_spans[index] = g_spans[g_span_count - 1];
   g_span_count--;
 }
@@ -342,6 +346,7 @@ static KIT_SPAN *kit_span_add(PUCHAR base, SIZE_T size, ULONG xbox_protection, B
   s->Mappable = mappable;
   s->InArena = kit_root_of_addr(base) != NULL;
   s->Placeholder = TRUE;
+  s->SlotPfn = NULL;
   return s;
 }
 

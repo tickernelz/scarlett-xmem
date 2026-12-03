@@ -438,71 +438,42 @@ static BOOL kit_store_page_outside(PUCHAR page, BOOL release_va) {
   return TRUE;
 }
 
-enum { KIT_OUTSIDE_SLOTS = 1 << 18, KIT_OUTSIDE_TOMB = 1 };
+static ULONG_PTR *kit_outside_table(KIT_SPAN *span) {
+  if (!span->SlotPfn) {
+    SIZE_T pages = span->Size >> KIT_PAGE_SHIFT;
+    span->SlotPfn = (ULONG_PTR *)HeapAlloc(g_heap, HEAP_ZERO_MEMORY, sizeof(ULONG_PTR) * pages);
+    if (!span->SlotPfn) {
+      kit_report_failure("outside table: heap", ERROR_NOT_ENOUGH_MEMORY);
+      return NULL;
+    }
+  }
+  return span->SlotPfn;
+}
 
-static PUCHAR g_outside_va[KIT_OUTSIDE_SLOTS];
-static ULONG_PTR g_outside_page[KIT_OUTSIDE_SLOTS];
-static ULONG_PTR g_outside_live;
-
-static ULONG_PTR kit_outside_hash(PUCHAR page) {
-  ULONG_PTR v = ((ULONG_PTR)page >> KIT_PAGE_SHIFT) * 0x9E3779B97F4A7C15ULL;
-  return (v >> 19) & (KIT_OUTSIDE_SLOTS - 1);
+static SIZE_T kit_outside_index(KIT_SPAN *span, PUCHAR page) {
+  return (SIZE_T)(page - span->Base) >> KIT_PAGE_SHIFT;
 }
 
 static BOOL kit_outside_put(PUCHAR page, ULONG_PTR pfn) {
-  ULONG_PTR at = kit_outside_hash(page), first = ~(ULONG_PTR)0, step;
-  for (step = 0; step < KIT_OUTSIDE_SLOTS; step++) {
-    ULONG_PTR slot = (at + step) & (KIT_OUTSIDE_SLOTS - 1);
-    PUCHAR cur = g_outside_va[slot];
-    if (cur == page) {
-      g_outside_page[slot] = pfn;
-      return TRUE;
-    }
-    if (cur == (PUCHAR)(ULONG_PTR)KIT_OUTSIDE_TOMB) {
-      if (first == ~(ULONG_PTR)0) first = slot;
-      continue;
-    }
-    if (!cur) {
-      if (first != ~(ULONG_PTR)0) slot = first;
-      g_outside_va[slot] = page;
-      g_outside_page[slot] = pfn;
-      g_outside_live++;
-      return TRUE;
-    }
-  }
-  if (first != ~(ULONG_PTR)0) {
-    g_outside_va[first] = page;
-    g_outside_page[first] = pfn;
-    g_outside_live++;
-    return TRUE;
-  }
-  return FALSE;
+  KIT_SPAN *span = kit_span_find(page);
+  ULONG_PTR *table;
+  if (!span) return FALSE;
+  table = kit_outside_table(span);
+  if (!table) return FALSE;
+  table[kit_outside_index(span, page)] = pfn;
+  return TRUE;
 }
 
 static ULONG_PTR kit_outside_pfn_of(PUCHAR page) {
-  ULONG_PTR at = kit_outside_hash(page), step;
-  for (step = 0; step < KIT_OUTSIDE_SLOTS; step++) {
-    ULONG_PTR slot = (at + step) & (KIT_OUTSIDE_SLOTS - 1);
-    PUCHAR cur = g_outside_va[slot];
-    if (cur == page) return g_outside_page[slot];
-    if (!cur) return 0;
-  }
-  return 0;
+  KIT_SPAN *span = kit_span_find(page);
+  if (!span || !span->SlotPfn) return 0;
+  return span->SlotPfn[kit_outside_index(span, page)];
 }
 
 static VOID kit_outside_drop(PUCHAR page) {
-  ULONG_PTR at = kit_outside_hash(page), step;
-  for (step = 0; step < KIT_OUTSIDE_SLOTS; step++) {
-    ULONG_PTR slot = (at + step) & (KIT_OUTSIDE_SLOTS - 1);
-    PUCHAR cur = g_outside_va[slot];
-    if (cur == page) {
-      g_outside_va[slot] = (PUCHAR)(ULONG_PTR)KIT_OUTSIDE_TOMB;
-      g_outside_page[slot] = 0;
-      g_outside_live--;
-      return;
-    }
-    if (!cur) return;
-  }
+  KIT_SPAN *span = kit_span_find(page);
+  if (!span || !span->SlotPfn) return;
+  span->SlotPfn[kit_outside_index(span, page)] = 0;
 }
 
 BOOL kit_outside_resolve(PUCHAR page, ULONG_PTR *pfn_out) {
@@ -515,6 +486,20 @@ BOOL kit_outside_resolve(PUCHAR page, ULONG_PTR *pfn_out) {
 static BOOL kit_outside_release_va(PUCHAR page) {
   ULONG_PTR pfn = kit_outside_pfn_of(page);
   if (pfn) {
+    KIT_ROOT *owner = kit_root_of_pfn(pfn);
+    ULONG_PTR k = kit_pfn_index(pfn);
+    if (owner && owner->MapCount[k] && owner->Home[k] == (ULONG_PTR)page) {
+      if (!owner->Store[k]) owner->Store[k] = (PUCHAR)HeapAlloc(g_heap, 0, (SIZE_T)KIT_PAGE);
+      if (!owner->Store[k]) {
+        kit_report_failure("outside release: store", ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+      }
+      memcpy(owner->Store[k], page, (SIZE_T)KIT_PAGE);
+      kit_count_copy();
+      owner->HasData[k] = 1;
+      owner->Home[k] = 0;
+      owner->MapCount[k] = 0;
+    }
     kit_outside_drop(page);
     if (!VirtualFree(page, (SIZE_T)KIT_PAGE, XMEM_MEM_RELEASE | XMEM_MEM_PRESERVE_PLACEHOLDER)) {
       kit_report_failure("outside release: restore placeholder", GetLastError());
@@ -647,17 +632,16 @@ static BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PU
         kit_count_copy();
       } else if (!src) RtlZeroMemory(at, (SIZE_T)KIT_PAGE);
       if (!kit_outside_put(at, page_array[i])) {
-        kit_report_failure("outside alias: page table full", ERROR_NOT_ENOUGH_MEMORY);
+        kit_report_failure("outside copy: page table", ERROR_NOT_ENOUGH_MEMORY);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
       }
-      g_stats.AliasMirrors++;
-      g_stats.Maps++;
+      g_stats.Fills++;
     }
     QueryPerformanceCounter(&c1);
     QueryPerformanceFrequency(&f);
-    kit_note("outside alias copy: pages", (ULONGLONG)count, (ULONGLONG)(ULONG_PTR)page);
-    kit_note("outside alias copy ms*1000", (ULONGLONG)(((c1.QuadPart - c0.QuadPart) * 1000000) / f.QuadPart), (ULONGLONG)(ULONG_PTR)page);
+    kit_note("outside copy: pages", (ULONGLONG)count, (ULONGLONG)(ULONG_PTR)page);
+    kit_note("outside copy ms*1000", (ULONGLONG)(((c1.QuadPart - c0.QuadPart) * 1000000) / f.QuadPart), (ULONGLONG)(ULONG_PTR)page);
     return TRUE;
   }
   for (i = 0; i < count; i++) {
@@ -675,7 +659,7 @@ static BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PU
   }
   for (i = 0; i < count; i++) {
     if (!kit_outside_put(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i])) {
-      kit_report_failure("outside map: page table full", ERROR_NOT_ENOUGH_MEMORY);
+      kit_report_failure("outside map: page table", ERROR_NOT_ENOUGH_MEMORY);
       SetLastError(ERROR_NOT_ENOUGH_MEMORY);
       return FALSE;
     }

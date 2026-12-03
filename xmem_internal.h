@@ -83,6 +83,7 @@ typedef struct _KIT_SPAN {
   BOOL Mappable;
   BOOL InArena;
   BOOL Placeholder;
+  ULONG_PTR *SlotPfn;
 } KIT_SPAN;
 
 typedef struct _KIT_SPAN_INFO {

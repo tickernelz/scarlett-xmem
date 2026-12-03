@@ -937,6 +937,18 @@ int main(int argc, char **argv) {
     CHECK(mpp(out1 + 8 * PAGE, 2, NULL) == out1 + 8 * PAGE, "outside span: unmap the second run");
     CHECK(mpp(out1, 4, NULL) == out1, "outside span: unmap the first run");
     CHECK(poa(out1) == 0, "outside span: page_of_address of an unmapped page is 0"); }
+  { PUCHAR src = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    PUCHAR dst = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    ULONG_PTR one[1], n = 1;
+    int same = 1;
+    CHECK(src && dst && app(0, &n, one) && n == 1, "outside move: spans and one token");
+    CHECK(mpp(src, 1, one) == src, "outside move: map into the first span");
+    for (i = 0; i < PAGE; i++) src[i] = 0x5A;
+    CHECK(mpp(src, 1, NULL) == src, "outside move: unmap the first span");
+    CHECK(mpp(dst, 1, one) == dst, "outside move: the same token maps into another span after unmap");
+    for (i = 0; i < PAGE; i++) if (dst[i] != 0x5A) { same = 0; break; }
+    CHECK(same, "outside move: the page content survived the unmap");
+    CHECK(mpp(dst, 1, NULL) == dst, "outside move: unmap the second span"); }
   rc = 0;
 fail:
   (void)i; (void)s;
