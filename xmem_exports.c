@@ -11,13 +11,15 @@ __declspec(dllexport) SIZE_T WINAPI xmem_kit_arena_size(VOID) {
 }
 
 __declspec(dllexport) BOOL WINAPI xmem_kit_is_physical_address(PVOID address) {
-  return xmem_kit_page_of_address(address) != 0;
+  return kit_root_of_addr(address) != NULL;
 }
 
 __declspec(dllexport) ULONG_PTR WINAPI xmem_kit_page_of_address(PVOID address) {
   KIT_ROOT *r = kit_root_of_addr(address);
+  ULONG_PTR slot;
   if (!r) return 0;
-  return r->PfnBase + kit_slot_of(r, (PUCHAR)address) + 1;
+  slot = kit_slot_of(r, (PUCHAR)address);
+  return slot < r->Pages ? r->SlotPfn[slot] : 0;
 }
 
 __declspec(dllexport) SIZE_T WINAPI xmem_kit_page_size(VOID) {
