@@ -949,6 +949,30 @@ int main(int argc, char **argv) {
     for (i = 0; i < PAGE; i++) if (dst[i] != 0x5A) { same = 0; break; }
     CHECK(same, "outside move: the page content survived the unmap");
     CHECK(mpp(dst, 1, NULL) == dst, "outside move: unmap the second span"); }
+  { PUCHAR dead = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    PUCHAR next = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    ULONG_PTR dp[32], dn = 32, one;
+    CHECK(dead && next && app(0, &dn, dp) && dn == 32, "span drop: two spans and 32 tokens");
+    CHECK(mpp(dead, 32, dp) == dead, "span drop: map 32 pages");
+    CHECK(VirtualFree(dead, 0, MEM_RELEASE) && VirtualFree(dead + 32 * PAGE, 0, MEM_RELEASE) && state_of(dead) == MEM_FREE, "span drop: the game frees the span with VirtualFree");
+    CHECK(va(dead, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4) == dead, "span drop: the same range is reserved again");
+    CHECK(poa(dead) == 0, "span drop: the dropped span's old slot reports no token");
+    one = dp[0];
+    CHECK(mpp(next, 1, &one) == next && rs((ULONG_PTR)one) == next, "span drop: the dropped span's token maps into another span");
+    CHECK(mpp(next, 1, NULL) == next && fpp(32, dp), "span drop: unmap and free"); }
+  { PUCHAR live = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    PUCHAR next = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    ULONG_PTR lp[8], ln = 8, one;
+    int kept = 1;
+    CHECK(live && next && app(0, &ln, lp) && ln == 8, "span drop, live va: two spans and eight tokens");
+    CHECK(mpp(live, 8, lp) == live, "span drop, live va: map the head of the span");
+    for (i = 0; i < 8 * PAGE; i++) live[i] = 0x3C;
+    CHECK(va(live + 8 * PAGE, 8 * PAGE, 0x20405000, XMEM_MAPPABLE, 0x4) == live + 8 * PAGE, "span drop, live va: commit the next run, replacing the old span");
+    one = lp[3];
+    CHECK(mpp(next, 1, &one) == next && rs((ULONG_PTR)one) == next, "span drop, live va: the token maps into another span");
+    for (i = 0; i < PAGE; i++) if (next[i] != 0x3C) { kept = 0; break; }
+    CHECK(kept, "span drop, live va: the page content was kept");
+    CHECK(mpp(next, 1, NULL) == next && fpp(8, lp), "span drop, live va: unmap and free"); }
   rc = 0;
 fail:
   (void)i; (void)s;

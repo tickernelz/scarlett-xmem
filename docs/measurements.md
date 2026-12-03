@@ -15,3 +15,17 @@ Three runs of three reps per build. The probe opens a heap on a window base, pla
 - 2026-12-01 00:58:48, xmem.dll `e31195f0`, d3d12_xs `87847012`: `map refused` gone, 5/5 `XMemMapPhysicalPages` accepted, window 0 active (`0x7fff0000`, 2046 MiB). Next gate in `d3d12_xs`: `window heap 0: open hr=0 gpu_alias=0`.
 
 The debug lines t0 (`XMemVirtualAlloc`) and m0/m1/m2 (`MapPhysicalPages`, `Scatter`, `AllocatePhysicalPages`) are always on: size, flags, result address, error. The design record with every run is DESIGN.md.
+
+## Outside span page table
+
+`test/xmem_bench.exe` reserves one-page spans, then a 32 GiB mappable span, takes 99,776 page tokens and times `XMemMapPhysicalPages(span, 99776, tokens)`. `XMEM_KIT_BENCH_SPANS` sets the span table size, `XMEM_KIT_LOW_MB` and `XMEM_KIT_RESERVE_MB` change the arena.
+
+- Before the per-span index (`xmem.dll` `08472981`), `XMEM_KIT_BENCH_SPANS=4000 XMEM_KIT_LOW_MB=64 XMEM_KIT_RESERVE_MB=6656 wine test/xmem_bench.exe`: `pages=99776 spans=4001 ms=2719.5 / 2852.2 / 2654.8`.
+- After (`xmem.dll` `71a3a035`), same command: `pages=99776 spans=4001 ms=2470.4 / 2756.5 / 3371.5`.
+- The removed work, timed through `xmem_kit_span_of` on the same table: `199552 lookups spans=4001 ms=185.2 / 185.3 / 185.4`; the export also takes the lock, so that is an upper bound for the two lookups per page the map call no longer makes.
+- Default arena, 33 spans, no `XMEM_KIT_*` set: before `pages=99776 spans=33 ms=14122.9 / 11295.7 / 11803.8`, after `ms=11354.2 / 12358.8 / 11216.6`.
+
+The fresh map is dominated by committing the 6.09 GiB run and by the per-page store scan over both reservations, so the 199,552 span-table scans removed per call sit inside the run-to-run noise of the whole call; the third line measures exactly that work.
+
+A span an outside `VirtualFree` freed, or an overlapping reservation replaced, now clears `Home` and `MapCount` for the pages it held and keeps their contents when the VA is still committed. `bash test.sh` (150 checks) and `XMEM_KIT_ALIAS=mirror bash test.sh` (195 checks) cover both; the same test binary against `2780269` fails at `span drop: the dropped span's token maps into another span` with error 50, and page faults in mirror mode.
+

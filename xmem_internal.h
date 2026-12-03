@@ -238,6 +238,7 @@ BOOL kit_placeholder_at(PUCHAR at, SIZE_T size);
 PVOID kit_virtual_alloc2(PVOID base, SIZE_T size, DWORD allocation_type, DWORD protection, const MEM_ADDRESS_REQUIREMENTS *req);
 BOOL kit_commit_placeholder_range(PUCHAR at, SIZE_T size, DWORD protection);
 BOOL kit_outside_resolve(PUCHAR page, ULONG_PTR *pfn_out);
+VOID kit_outside_forget_span(KIT_SPAN *span);
 __declspec(dllexport) PVOID WINAPI XMemVirtualAlloc(PVOID base_address, SIZE_T size, DWORD allocation_type, ULONGLONG xmem_flags, DWORD page_protection);
 BOOL kit_pfn_valid(ULONG_PTR pfn);
 ULONG_PTR kit_pfn_index(ULONG_PTR pfn);
