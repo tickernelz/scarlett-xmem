@@ -39,7 +39,7 @@ Every XMem call is answered from that model. A request larger than the arena ret
 | Page mapping | Map, unmap and remap with the contents following the page; scatter; a real alias is refused by default, the mirror is opt-in |
 | Adopted windows | 8 slots growing to 64, released from the game's own `VirtualFree` |
 | Budget guard | Off by default; `XMEM_KIT_BUDGET_MB=338` arms it, and a trip exits 77 with one line |
-| CPU host test | 116 checks pass in the default run; 156 with the mirror or eager mode, 172 with the 6,720-page bench, 248 with adaptive |
+| CPU host test | 116 checks pass in the default run; 157 with the mirror or eager mode, 173 with the 6,720-page bench, 249 with adaptive |
 
 The arena probe proves the GPU sees CPU writes through a window heap (`Aliased 9/9`, negative control passes). The game's own canary on the same heap still reported `gpu_alias=0`, and the blocker at that point was outside this repository, in the graphics shim's descriptor translation. [docs/measurements.md](docs/measurements.md) lists every measured number and the run that produced it.
 
