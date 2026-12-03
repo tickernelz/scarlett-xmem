@@ -306,9 +306,11 @@ KIT_SPAN *kit_span_find(PUCHAR at) {
 }
 
 static VOID kit_span_drop(ULONG index) {
-  if (g_spans[index].SlotPfn) {
-    HeapFree(g_heap, 0, g_spans[index].SlotPfn);
-    g_spans[index].SlotPfn = NULL;
+  KIT_SPAN *span = &g_spans[index];
+  kit_outside_forget_span(span);
+  if (span->SlotPfn) {
+    HeapFree(g_heap, 0, span->SlotPfn);
+    span->SlotPfn = NULL;
   }
   g_spans[index] = g_spans[g_span_count - 1];
   g_span_count--;
