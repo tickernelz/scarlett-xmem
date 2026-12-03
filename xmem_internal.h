@@ -12,6 +12,7 @@
 #define KIT_PAGE_SHIFT                  16
 #define KIT_2MB                         0x200000ULL
 #define KIT_CLUSTER_PAGES               32
+#define KIT_PFN_GRANULE                 16
 #define KIT_MIN_ARENA_BYTES             (64ULL << 20)
 #define KIT_4K                          0x1000ULL
 #define KIT_LOW_4G_LIMIT                0x100000000ULL

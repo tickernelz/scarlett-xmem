@@ -271,6 +271,8 @@ KIT_ROOT *kit_root_of_addr(const void *at) {
 
 KIT_ROOT *kit_root_of_pfn(ULONG_PTR pfn) {
   ULONG i;
+  if ((pfn % KIT_PFN_GRANULE) != 0) return NULL;
+  pfn /= KIT_PFN_GRANULE;
   for (i = 0; i < g_root_count; i++) {
     KIT_ROOT *r = &g_root[i];
     if (pfn > r->PfnBase && pfn <= r->PfnBase + r->Pages) return r;

@@ -36,6 +36,8 @@ typedef BOOL (WINAPI *FN_IsPhysical)(PVOID);
 typedef struct { UINT64 Base, Size; UINT32 Index, Reserved; } WIN;
 typedef struct { ULONG_PTR Maps, Fills, Unmaps, AliasRefused, OutsideArena, PagesFromReserve, PagesFromPool, WindowsActivated, IdentityMaps, AliasMirrors, AliasSyncs, AliasLazyArms, AliasLazyFaults; } STATS;
 
+#define PFN_STEP 16
+
 static int g_checks;
 static UINT64 g_watch_base;
 static UINT64 g_watch_size;
@@ -237,6 +239,11 @@ int main(int argc, char **argv) {
   CHECK((ULONG_PTR)res < 0x100000000ULL, "  and it landed below 4 GiB");
   CHECK(va(res + 32 * PAGE, 32 * PAGE, 0x20406000, 0x27, 0x4) == res + 32 * PAGE, "MEM_REPLACE_PLACEHOLDER on the second half (game pattern 0x27)");
   n = 64; CHECK(app(0, &n, pfn) && n == 64, "AllocatePhysicalPages 64");
+  { int aligned = 1, distinct = 1; ULONG_PTR j;
+    for (j = 0; j < n; j++) if ((pfn[j] % PFN_STEP) != 0) aligned = 0;
+    for (j = 1; j < n; j++) if ((pfn[j] / PFN_STEP) == (pfn[j - 1] / PFN_STEP)) distinct = 0;
+    CHECK(aligned, "allocated pfn tokens are multiples of 16 (the title stores pfn>>4 in 21 bits)");
+    CHECK(distinct, "  and pfn>>4 is unique per page, so that 21-bit field round-trips"); }
   CHECK(!wof((UINT64)(ULONG_PTR)res, &w) && wcount() == 0, "window_of is FALSE while the reservation is still a placeholder");
   CHECK(mpp(res + 32 * PAGE, 32, pfn + 32) == res + 32 * PAGE, "map 32 pages into the second half (any pfn to any VA)");
   CHECK(state_of(res + 32 * PAGE) == MEM_COMMIT, "  the VA is committed now");
@@ -871,6 +878,16 @@ int main(int argc, char **argv) {
     for (i = 0; i < 10; i++) VirtualFree(regions[i], 0, MEM_RELEASE);
     CHECK(acount() == a0, "growth: every free removes its slot");
   }
+  { PUCHAR res3 = (PUCHAR)va(NULL, 4 * PAGE, 0x42000, XMEM_32BIT, 0x1);
+    ULONG_PTR two[2], n2 = 2;
+    CHECK(res3 && va(res3, 4 * PAGE, 0x20406000, 0x27, 0x4) == res3, "granule reservation");
+    CHECK(app(0, &n2, two) && n2 == 2 && two[1] - two[0] == PFN_STEP, "two page tokens differ by one granule step, not by one");
+    CHECK(mpp(res3, 2, two) == res3, "two consecutive pfn tokens map to two VAs");
+    res3[5] = 0x11; res3[PAGE + 5] = 0x22;
+    CHECK(mpp(res3, 2, NULL) == res3, "  unmap them");
+    CHECK(mpp(res3, 2, two) == res3, "  remap them");
+    CHECK(res3[5] == 0x11 && res3[PAGE + 5] == 0x22, "  each VA kept its own page: no alias between a token and token+16");
+    CHECK(mpp(res3, 2, NULL) == res3, "  unmap again"); }
   rc = 0;
 fail:
   (void)i; (void)s;
