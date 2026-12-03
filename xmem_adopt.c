@@ -115,17 +115,15 @@ static ULONG kit_adopted_reap_locked(KIT_ADOPT_FREED *out, ULONG max) {
 
 static ULONG kit_adopted_release_locked(UINT64 base, UINT64 size, KIT_ADOPT_FREED *out, ULONG max) {
   ULONG i, n = 0;
-  for (i = 0; i < g_adopted_cap; i++) {
+  for (i = 0; i < g_adopted_cap && n < max; i++) {
     KIT_ADOPTED *a = &g_adopted[i];
     UINT64 end, want;
     if (!a->Active) continue;
     end = a->Base + a->Size;
     want = size ? base + size : base + 1;
     if (a->Region != base && !(a->Base < want && end > base)) continue;
-    if (n < max) {
-      out[n].Base = a->Base;
-      out[n].Size = a->Size;
-    }
+    out[n].Base = a->Base;
+    out[n].Size = a->Size;
     n++;
     a->Active = FALSE;
     if (g_adopted_live) g_adopted_live--;
@@ -212,7 +210,13 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
         kit_note_adopted("adopt: already adopted", allocation_base, region_size, KIT_ROOTS + (UINT32)i);
         return TRUE;
       }
-      ULONG need = g_adopted_live - kept + parts;
+      ULONG need;
+      if (kept > KIT_ADOPT_BATCH) {
+        LeaveCriticalSection(&g_lock);
+        kit_note_adopted("adopt refused (too many parts to report, the window keeps its old extent)", allocation_base, region_size, (UINT32)kept);
+        return FALSE;
+      }
+      need = g_adopted_live - kept + parts;
       if (need > kit_adopted_limit()) {
         LeaveCriticalSection(&g_lock);
         InterlockedIncrement(&g_adopt_refused_full);
@@ -226,21 +230,14 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
         return FALSE;
       }
       kit_note_adopted("adopt: extending a window that did not cover its allocation", allocation_base, region_size, (UINT32)kept);
-      for (;;) {
-        ULONG batch = 0;
-        for (j = 0; j < g_adopted_cap && batch < KIT_ADOPT_BATCH; j++) {
-          if (!g_adopted[j].Active || g_adopted[j].Region != allocation_base) continue;
-          freed[batch].Base = g_adopted[j].Base;
-          freed[batch].Size = g_adopted[j].Size;
-          batch++;
-          g_adopted[j].Active = FALSE;
-          if (g_adopted_live) g_adopted_live--;
-          g_adopted_released++;
-        }
-        if (!batch) break;
-        LeaveCriticalSection(&g_lock);
-        kit_adopted_notify(freed, batch);
-        EnterCriticalSection(&g_lock);
+      for (j = 0; j < g_adopted_cap && freed_n < kept; j++) {
+        if (!g_adopted[j].Active || g_adopted[j].Region != allocation_base) continue;
+        freed[freed_n].Base = g_adopted[j].Base;
+        freed[freed_n].Size = g_adopted[j].Size;
+        freed_n++;
+        g_adopted[j].Active = FALSE;
+        if (g_adopted_live) g_adopted_live--;
+        g_adopted_released++;
       }
       break;
     }
