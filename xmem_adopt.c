@@ -29,6 +29,13 @@ static volatile LONG g_free_calls;
 static volatile LONG g_free_releases;
 static volatile LONG g_free_decommits;
 static volatile LONG g_free_nomatch;
+static volatile LONG g_freeex_calls;
+static volatile LONG g_ntfree_calls;
+static volatile LONG g_unmap_calls;
+static volatile LONG g_unmapsection_calls;
+volatile LONG g_xmem_free_calls;
+volatile LONG g_xmem_free_default_calls;
+volatile LONG g_xmem_free_physical_calls;
 static KIT_WINDOW_RELEASED g_adopted_watch;
 static KIT_VIRTUAL_FREE g_virtual_free;
 static volatile LONG g_virtual_free_state;
@@ -62,15 +69,22 @@ static VOID kit_note_adopt_slots(const char *tag, UINT64 slots, UINT64 live) {
 
 static VOID kit_note_adopt_stats(const char *tag) {
   char line[352];
+  char paths[256];
   int n = _snprintf_s(line, sizeof(line), _TRUNCATE,
-    "[xmem_kit] adopt stats %s live=%u regions=%u windows=%u released=%u peak=%u cap=%u limit=%u calls=%ld refused_full=%ld release_calls=%ld free_calls=%ld free_release=%ld free_decommit=%ld free_nomatch=%ld",
+    "[xmem_kit] adopt stats %s live=%u regions=%u windows=%u released=%u peak=%u cap=%u limit=%u calls=%ld refused_full=%ld release_calls=%ld",
     tag, (unsigned)g_adopted_live, (unsigned)g_adopted_regions, (unsigned)g_adopted_windows,
     (unsigned)g_adopted_released, (unsigned)g_adopted_peak, (unsigned)g_adopted_cap, (unsigned)kit_adopted_limit(),
     (long)InterlockedCompareExchange(&g_adopt_calls, 0, 0), (long)InterlockedCompareExchange(&g_adopt_refused_full, 0, 0),
-    (long)InterlockedCompareExchange(&g_release_calls, 0, 0), (long)InterlockedCompareExchange(&g_free_calls, 0, 0),
-    (long)InterlockedCompareExchange(&g_free_releases, 0, 0), (long)InterlockedCompareExchange(&g_free_decommits, 0, 0),
-    (long)InterlockedCompareExchange(&g_free_nomatch, 0, 0));
+    (long)InterlockedCompareExchange(&g_release_calls, 0, 0));
+  int m = _snprintf_s(paths, sizeof(paths), _TRUNCATE,
+    "[xmem_kit] free paths virtual_free=%ld virtual_free_ex=%ld nt_free_virtual_memory=%ld unmap_view=%ld unmap_section=%ld xmem_free=%ld xmem_free_default=%ld xmem_free_physical=%ld free_release=%ld free_nomatch=%ld",
+    (long)InterlockedCompareExchange(&g_free_calls, 0, 0), (long)InterlockedCompareExchange(&g_freeex_calls, 0, 0),
+    (long)InterlockedCompareExchange(&g_ntfree_calls, 0, 0), (long)InterlockedCompareExchange(&g_unmap_calls, 0, 0),
+    (long)InterlockedCompareExchange(&g_unmapsection_calls, 0, 0), (long)InterlockedCompareExchange(&g_xmem_free_calls, 0, 0),
+    (long)InterlockedCompareExchange(&g_xmem_free_default_calls, 0, 0), (long)InterlockedCompareExchange(&g_xmem_free_physical_calls, 0, 0),
+    (long)InterlockedCompareExchange(&g_free_releases, 0, 0), (long)InterlockedCompareExchange(&g_free_nomatch, 0, 0));
   if (n > 0) OutputDebugStringA(line);
+  if (m > 0) OutputDebugStringA(paths);
 }
 
 VOID kit_adopt_init_note(VOID) {
@@ -408,6 +422,59 @@ static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type)
   return ok;
 }
 
+typedef BOOL (WINAPI *KIT_VIRTUAL_FREE_EX)(HANDLE, PVOID, SIZE_T, DWORD);
+typedef LONG (WINAPI *KIT_NT_FREE_VIRTUAL_MEMORY)(HANDLE, PVOID *, PSIZE_T, ULONG);
+typedef BOOL (WINAPI *KIT_UNMAP_VIEW)(LPCVOID);
+typedef LONG (WINAPI *KIT_NT_UNMAP_SECTION)(HANDLE, PVOID);
+static KIT_VIRTUAL_FREE_EX g_virtual_free_ex;
+static KIT_NT_FREE_VIRTUAL_MEMORY g_nt_free_virtual_memory;
+static KIT_UNMAP_VIEW g_unmap_view;
+static KIT_NT_UNMAP_SECTION g_nt_unmap_section;
+
+static BOOL WINAPI kit_virtual_free_ex_hook(HANDLE process, PVOID address, SIZE_T size, DWORD type) {
+  BOOL ok;
+  InterlockedIncrement(&g_freeex_calls);
+  if (!g_virtual_free_ex) {
+    SetLastError(ERROR_INVALID_FUNCTION);
+    return FALSE;
+  }
+  ok = g_virtual_free_ex(process, address, size, type);
+  if (ok && address && g_state == KIT_STATE_READY && process == g_process) {
+    if (type & XMEM_MEM_RELEASE) kit_adopted_release_now((UINT64)(ULONG_PTR)address, 0);
+    else if (type & XMEM_MEM_DECOMMIT) kit_adopted_release_now((UINT64)(ULONG_PTR)address, (UINT64)size);
+  }
+  return ok;
+}
+
+static LONG WINAPI kit_nt_free_virtual_memory_hook(HANDLE process, PVOID *base, PSIZE_T size, ULONG type) {
+  LONG status;
+  PVOID address = base ? *base : NULL;
+  SIZE_T want = size ? *size : 0;
+  InterlockedIncrement(&g_ntfree_calls);
+  if (!g_nt_free_virtual_memory) return -1073741822L;
+  status = g_nt_free_virtual_memory(process, base, size, type);
+  if (status >= 0 && address && g_state == KIT_STATE_READY && process == g_process) {
+    if (type & XMEM_MEM_RELEASE) kit_adopted_release_now((UINT64)(ULONG_PTR)address, 0);
+    else if (type & XMEM_MEM_DECOMMIT) kit_adopted_release_now((UINT64)(ULONG_PTR)address, (UINT64)want);
+  }
+  return status;
+}
+
+static BOOL WINAPI kit_unmap_view_hook(LPCVOID address) {
+  InterlockedIncrement(&g_unmap_calls);
+  if (!g_unmap_view) {
+    SetLastError(ERROR_INVALID_FUNCTION);
+    return FALSE;
+  }
+  return g_unmap_view(address);
+}
+
+static LONG WINAPI kit_nt_unmap_section_hook(HANDLE process, PVOID base) {
+  InterlockedIncrement(&g_unmapsection_calls);
+  if (!g_nt_unmap_section) return -1073741822L;
+  return g_nt_unmap_section(process, base);
+}
+
 static BOOL kit_handle_synchronous(HANDLE file) {
   ULONG_PTR status_block[2] = {0, 0};
   ULONG mode = 0;
@@ -483,13 +550,18 @@ BOOL kit_hook_title_read_file(VOID) {
 }
 
 BOOL kit_hook_title_virtual_free(VOID) {
-  BOOL patched;
-  char line[96];
+  BOOL patched, patched_ex, patched_nt, patched_unmap, patched_unmap_section;
+  char line[192];
   LONG state = InterlockedCompareExchange(&g_virtual_free_state, 1, 0);
   if (state != 0) return state == 2;
   patched = kit_patch_title_import("VirtualFree", (ULONG_PTR)(void (*)(void))kit_virtual_free_hook, (ULONG_PTR *)&g_virtual_free);
+  patched_ex = kit_patch_title_import("VirtualFreeEx", (ULONG_PTR)(void (*)(void))kit_virtual_free_ex_hook, (ULONG_PTR *)&g_virtual_free_ex);
+  patched_nt = kit_patch_title_import("NtFreeVirtualMemory", (ULONG_PTR)(void (*)(void))kit_nt_free_virtual_memory_hook, (ULONG_PTR *)&g_nt_free_virtual_memory);
+  patched_unmap = kit_patch_title_import("UnmapViewOfFile", (ULONG_PTR)(void (*)(void))kit_unmap_view_hook, (ULONG_PTR *)&g_unmap_view);
+  patched_unmap_section = kit_patch_title_import("NtUnmapViewOfSection", (ULONG_PTR)(void (*)(void))kit_nt_unmap_section_hook, (ULONG_PTR *)&g_nt_unmap_section);
   InterlockedExchange(&g_virtual_free_state, patched ? 2 : 3);
-  _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] virtual free hook patched=%d", patched ? 1 : 0);
+  _snprintf_s(line, sizeof(line), _TRUNCATE, "[xmem_kit] free hook tree patched=%d virtual_free_ex=%d nt_free_virtual_memory=%d unmap_view=%d nt_unmap_section=%d", patched ? 1 : 0,
+    patched_ex ? 1 : 0, patched_nt ? 1 : 0, patched_unmap ? 1 : 0, patched_unmap_section ? 1 : 0);
   OutputDebugStringA(line);
   return patched;
 }

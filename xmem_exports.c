@@ -204,6 +204,7 @@ __declspec(dllexport) PVOID WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attri
 
 __declspec(dllexport) VOID WINAPI XMemFreeDefault(PVOID address, ULONGLONG attributes) {
   ULONGLONG memory_type = (attributes >> XALLOC_MEMORY_TYPE_SHIFT) & 0xF;
+  InterlockedIncrement(&g_xmem_free_default_calls);
   SIZE_T alignment;
   if (!address) return;
   if (memory_type >= XALLOC_MEMTYPE_PHYSICAL_MIN && memory_type <= XALLOC_MEMTYPE_PHYSICAL_MAX) {
@@ -220,6 +221,7 @@ __declspec(dllexport) PVOID WINAPI XMemAlloc(SIZE_T size, ULONGLONG attributes) 
 }
 
 __declspec(dllexport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes) {
+  InterlockedIncrement(&g_xmem_free_calls);
   if (!address || !kit_ready()) return;
   if (g_hooks && g_hooks->FreeRoutine) g_hooks->FreeRoutine(address, attributes);
   else XMemFreeDefault(address, attributes);
