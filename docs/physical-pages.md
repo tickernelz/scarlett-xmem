@@ -33,3 +33,13 @@ The game's audio init calls `XMemAlloc(size, 0xF0814000)` for a 384 KiB pool buf
 `XMemAllocDefault` now serves physical memory types from the arena. `kit_phys_alloc` finds a run of free 64 KiB slots, at the requested alignment, inside a window that is already active (big root first, then low root), takes the same number of physical pages from the free pool, and maps them into the run. The returned VA is real committed arena memory: CPU writes through it are visible to the GPU through the window heap, and the pages are counted in `GameAllocatedPhysicalPageCount`. Physical allocations are never placed in a window that would have to be activated first, so an allocation never commits or destroys a region the game reserved for its own purposes. Each allocation is recorded and `XMemFreeDefault` unmaps it, frees its physical pages, and returns the slots. Calling `XMemFreeDefault` with physical attributes on an address that is not one of these blocks is reported and ignored, so it cannot free a heap block by mistake.
 
 The host test proves the 384 KiB and 10 MiB blocks with the exact game attributes: aligned, writable and readable end to end, a physical arena address, reusable after free, and reading zeroes on reuse rather than the previous bytes. A block beyond the arena size is refused with NULL.
+
+## Page placement for the graphics shim
+
+`xmem_kit_place_pages(va, count, page_array)` and `xmem_kit_unplace_pages(va, count)` serve `CopyPageMappingsX` and `ClearPageMappingsX` in the graphics shim. They accept a span the game created without `MEM_MAPPABLE` (the page-pool destination at `0x640000000` sits in a 24 GiB span whose `Mappable` is false) and keep the span state in this DLL:
+
+- a page in a placeholder takes its sub-range out of the placeholder and replaces only that range, so a later map into the same span still succeeds;
+- a token that is already mapped is copied into the destination page (an eager copy of the canonical page, not a live alias: a later write to the canonical page does not reach the destination) and the copy is counted in `Fills`, not in `Maps`;
+- unplace saves the canonical page into `Store`, clears `Home` and `MapCount` and returns the VA to a placeholder, so the token can be mapped somewhere else with its content intact.
+
+Every outside mapping is indexed per span in `KIT_SPAN.SlotPfn`, one slot per 64 KiB page, allocated on the first placement (3 MiB for 24 GiB) instead of a global table.
