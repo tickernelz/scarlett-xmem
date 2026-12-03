@@ -884,6 +884,31 @@ int main(int argc, char **argv) {
     for (i = 0; i < 10; i++) VirtualFree(regions[i], 0, MEM_RELEASE);
     CHECK(acount() == a0, "growth: every free removes its slot");
   }
+  {
+    PVOID many[65];
+    UINT32 i, a0 = acount();
+    int all = 1;
+    for (i = 0; i < 65; i++) many[i] = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    for (i = 0; i < 65 && all; i++) all = wadopt((UINT64)(ULONG_PTR)many[i], 4 * PAGE) != 0;
+    CHECK(all, "demand: sixty-five live regions are all adopted");
+    CHECK(acount() == a0 + 65, "demand: every one of the sixty-five regions holds a window");
+    for (i = 0; i < 65; i++) VirtualFree(many[i], 0, MEM_RELEASE);
+    CHECK(acount() == a0, "demand: every free removes its slot");
+  }
+  {
+    UINT32 a0 = acount();
+    UINT64 at;
+    PVOID piece = VirtualAlloc(NULL, 4 * PAGE, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(piece != NULL, "grow: a reservation for a partially committed window exists");
+    at = (UINT64)(ULONG_PTR)piece;
+    CHECK(VirtualAlloc(piece, PAGE, MEM_COMMIT, PAGE_READWRITE) == piece, "grow: only the first 64 KiB is committed");
+    CHECK(wadopt(at, PAGE), "grow: the committed part is adopted");
+    CHECK(!wof(at + 2 * PAGE, &w), "grow: the uncommitted part is outside the window");
+    CHECK(VirtualAlloc(piece, 4 * PAGE, MEM_COMMIT, PAGE_READWRITE) == piece, "grow: the rest of the allocation is committed");
+    CHECK(wadopt(at, 4 * PAGE), "grow: re-adopting the allocation with its full extent reports success");
+    CHECK(wof(at + 2 * PAGE, &w) && w.Base == at && w.Size == 4 * PAGE, "grow: the window now covers the whole allocation");
+    CHECK(VirtualFree(piece, 0, MEM_RELEASE) && acount() == a0, "grow: the free removes the grown window");
+  }
   { PUCHAR res3 = (PUCHAR)va(NULL, 4 * PAGE, 0x42000, XMEM_32BIT, 0x1);
     ULONG_PTR two[2], n2 = 2;
     CHECK(res3 && va(res3, 4 * PAGE, 0x20406000, 0x27, 0x4) == res3, "granule reservation");
