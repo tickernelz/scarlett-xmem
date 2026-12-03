@@ -255,7 +255,7 @@ int main(int argc, char **argv) {
   CHECK(wat(0, &w) && w.Index == 0, "window_at(0)");
   res[32 * PAGE + 7] = 0x5A;
   CHECK(rs((ULONG_PTR)pfn[32]) == res + 32 * PAGE, "resolve(pfn) == the VA it is mapped to (token, not identity)");
-  CHECK(poa(res + 32 * PAGE) == pfn[32] && rs((ULONG_PTR)poa(res + 32 * PAGE)) == res + 32 * PAGE, "page_of_address(va) == the token mapped there, and resolve takes it back (not a dense page number)");
+  CHECK(poa(res + 32 * PAGE) == pfn[32] && rs((ULONG_PTR)poa(res + 32 * PAGE)) == res + 32 * PAGE, "page_of_address(va) == the token mapped at that slot, and resolve takes it back");
   CHECK(mpp(res + 32 * PAGE, 1, NULL) == res + 32 * PAGE, "unmap page 32");
   CHECK(state_of(res + 32 * PAGE) == MEM_COMMIT, "  VA stays committed (window is one region)");
   { ULONG_PTR one[1]; one[0] = pfn[32];
@@ -891,6 +891,16 @@ int main(int argc, char **argv) {
     CHECK(mpp(res3, 2, two) == res3, "  remap them");
     CHECK(res3[5] == 0x11 && res3[PAGE + 5] == 0x22, "  each VA kept its own page: no alias between a token and token+16");
     CHECK(mpp(res3, 2, NULL) == res3, "  unmap again"); }
+  { PUCHAR res4 = (PUCHAR)va(NULL, 2 * PAGE, 0x42000, XMEM_32BIT, 0x1);
+    ULONG_PTR sw[2], back[2], n4 = 2;
+    CHECK(res4 && va(res4, 2 * PAGE, 0x20406000, 0x27, 0x4) == res4, "page token of a mapped page: reservation");
+    CHECK(app(0, &n4, sw) && n4 == 2 && sw[0] != sw[1], "page token of a mapped page: two tokens");
+    back[0] = sw[1]; back[1] = sw[0];
+    CHECK(mpp(res4, 2, back) == res4, "page token of a mapped page: the second token onto slot 0 and the first onto slot 1");
+    CHECK(poa(res4) == sw[1] && rs((ULONG_PTR)poa(res4)) == res4, "page_of_address returns the token mapped at the va, not the slot's own token");
+    CHECK(poa(res4 + PAGE) == sw[0] && rs((ULONG_PTR)poa(res4 + PAGE)) == res4 + PAGE, "  the next slot reports the other token");
+    CHECK(mpp(res4, 1, NULL) == res4 && poa(res4) == 0, "page_of_address of an unmapped slot is 0");
+    CHECK(mpp(res4, 2, NULL) == res4, "  unmap the rest"); }
   rc = 0;
 fail:
   (void)i; (void)s;
