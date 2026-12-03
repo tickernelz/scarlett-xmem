@@ -438,8 +438,96 @@ static BOOL kit_store_page_outside(PUCHAR page, BOOL release_va) {
   return TRUE;
 }
 
-static BOOL kit_unmap_page_outside(PUCHAR page) {
+enum { KIT_OUTSIDE_SLOTS = 1 << 18, KIT_OUTSIDE_TOMB = 1 };
+
+static PUCHAR g_outside_va[KIT_OUTSIDE_SLOTS];
+static ULONG_PTR g_outside_page[KIT_OUTSIDE_SLOTS];
+static ULONG_PTR g_outside_live;
+
+static ULONG_PTR kit_outside_hash(PUCHAR page) {
+  ULONG_PTR v = ((ULONG_PTR)page >> KIT_PAGE_SHIFT) * 0x9E3779B97F4A7C15ULL;
+  return (v >> 19) & (KIT_OUTSIDE_SLOTS - 1);
+}
+
+static BOOL kit_outside_put(PUCHAR page, ULONG_PTR pfn) {
+  ULONG_PTR at = kit_outside_hash(page), first = ~(ULONG_PTR)0, step;
+  for (step = 0; step < KIT_OUTSIDE_SLOTS; step++) {
+    ULONG_PTR slot = (at + step) & (KIT_OUTSIDE_SLOTS - 1);
+    PUCHAR cur = g_outside_va[slot];
+    if (cur == page) {
+      g_outside_page[slot] = pfn;
+      return TRUE;
+    }
+    if (cur == (PUCHAR)(ULONG_PTR)KIT_OUTSIDE_TOMB) {
+      if (first == ~(ULONG_PTR)0) first = slot;
+      continue;
+    }
+    if (!cur) {
+      if (first != ~(ULONG_PTR)0) slot = first;
+      g_outside_va[slot] = page;
+      g_outside_page[slot] = pfn;
+      g_outside_live++;
+      return TRUE;
+    }
+  }
+  if (first != ~(ULONG_PTR)0) {
+    g_outside_va[first] = page;
+    g_outside_page[first] = pfn;
+    g_outside_live++;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static ULONG_PTR kit_outside_pfn_of(PUCHAR page) {
+  ULONG_PTR at = kit_outside_hash(page), step;
+  for (step = 0; step < KIT_OUTSIDE_SLOTS; step++) {
+    ULONG_PTR slot = (at + step) & (KIT_OUTSIDE_SLOTS - 1);
+    PUCHAR cur = g_outside_va[slot];
+    if (cur == page) return g_outside_page[slot];
+    if (!cur) return 0;
+  }
+  return 0;
+}
+
+static VOID kit_outside_drop(PUCHAR page) {
+  ULONG_PTR at = kit_outside_hash(page), step;
+  for (step = 0; step < KIT_OUTSIDE_SLOTS; step++) {
+    ULONG_PTR slot = (at + step) & (KIT_OUTSIDE_SLOTS - 1);
+    PUCHAR cur = g_outside_va[slot];
+    if (cur == page) {
+      g_outside_va[slot] = (PUCHAR)(ULONG_PTR)KIT_OUTSIDE_TOMB;
+      g_outside_page[slot] = 0;
+      g_outside_live--;
+      return;
+    }
+    if (!cur) return;
+  }
+}
+
+BOOL kit_outside_resolve(PUCHAR page, ULONG_PTR *pfn_out) {
+  ULONG_PTR pfn = kit_outside_pfn_of(page);
+  if (!pfn) return FALSE;
+  if (pfn_out) *pfn_out = pfn;
+  return TRUE;
+}
+
+static BOOL kit_outside_release_va(PUCHAR page) {
+  ULONG_PTR pfn = kit_outside_pfn_of(page);
+  if (pfn) {
+    kit_outside_drop(page);
+    if (!VirtualFree(page, (SIZE_T)KIT_PAGE, XMEM_MEM_RELEASE | XMEM_MEM_PRESERVE_PLACEHOLDER)) {
+      kit_report_failure("outside release: restore placeholder", GetLastError());
+      return FALSE;
+    }
+    g_stats.Unmaps++;
+    return TRUE;
+  }
   return kit_store_page_outside(page, TRUE);
+}
+
+static BOOL kit_unmap_page_outside(PUCHAR page) {
+  return kit_outside_release_va(page);
 }
 
 static VOID kit_fill_outside(PUCHAR page, ULONG_PTR pfn) {
@@ -502,28 +590,12 @@ static BOOL kit_commit_run_in_placeholder(KIT_SPAN *span, PUCHAR at, SIZE_T byte
   PUCHAR base = span->Base;
   SIZE_T head = (SIZE_T)(at - base), total = span->Size;
   if (head + bytes > total) return FALSE;
-  if (!kit_placeholder_at(base, total)) {
-    kit_report_failure("outside commit: span is not one placeholder", ERROR_INVALID_ADDRESS);
+  if (!kit_commit_placeholder_range(at, bytes, PAGE_READWRITE)) {
+    kit_report_failure("outside commit: range is not placeholder", GetLastError() ? GetLastError() : ERROR_INVALID_ADDRESS);
     SetLastError(ERROR_INVALID_ADDRESS);
     return FALSE;
   }
-  if (!VirtualFree(base, 0, XMEM_MEM_RELEASE)) {
-    kit_report_failure("outside commit: release placeholder", GetLastError());
-    return FALSE;
-  }
-  if (head && kit_virtual_alloc2(base, head, XMEM_MEM_RESERVE | XMEM_MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL) != base) {
-    kit_report_failure("outside commit: head placeholder", GetLastError());
-    return FALSE;
-  }
-  if (kit_virtual_alloc2(at, bytes, XMEM_MEM_RESERVE | XMEM_MEM_COMMIT, PAGE_READWRITE, NULL) != at) {
-    kit_report_failure("outside commit: committed run", GetLastError());
-    return FALSE;
-  }
-  if (head + bytes < total && kit_virtual_alloc2(at + bytes, total - head - bytes, XMEM_MEM_RESERVE | XMEM_MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL) != at + bytes) {
-    kit_report_failure("outside commit: tail placeholder", GetLastError());
-    return FALSE;
-  }
-  span->Placeholder = head + bytes < total;
+  span->Placeholder = TRUE;
   return TRUE;
 }
 
@@ -531,9 +603,11 @@ static VOID kit_mark_fresh_outside(PUCHAR page, ULONG_PTR pfn);
 
 static BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PULONG_PTR page_array) {
   ULONG_PTR i;
+  BOOL alias = FALSE, fresh = TRUE;
+  LARGE_INTEGER f, c0, c1;
   if (!page_array) {
     for (i = 0; i < count; i++) {
-      if (!kit_store_page_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), FALSE)) return FALSE;
+      if (!kit_outside_release_va(page + ((SIZE_T)i << KIT_PAGE_SHIFT))) return FALSE;
     }
     return TRUE;
   }
@@ -543,40 +617,73 @@ static BOOL kit_map_run_outside(KIT_SPAN *span, PUCHAR page, ULONG_PTR count, PU
       SetLastError(ERROR_INVALID_PARAMETER);
       return FALSE;
     }
-    if (kit_page_mapped_anywhere(page_array[i])) {
-      g_stats.AliasRefused++;
-      kit_note("outside map refused: page already mapped", (ULONGLONG)page_array[i], (ULONGLONG)(ULONG_PTR)page);
-      kit_note("outside map refused: home of pfn, requested va", (ULONGLONG)kit_root_of_pfn(page_array[i])->Home[kit_pfn_index(page_array[i])], (ULONGLONG)(ULONG_PTR)page);
+    if (kit_page_mapped_anywhere(page_array[i])) alias = TRUE;
+    else if (alias) {
+      kit_report_failure("outside map: a run mixes mapped and unmapped pages", ERROR_NOT_SUPPORTED);
       SetLastError(ERROR_NOT_SUPPORTED);
       return FALSE;
     }
   }
-  for (i = 0; i < count; i++) {
-    if (!kit_store_page_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), FALSE)) return FALSE;
+  if (alias && !g_alias_mirror) {
+    g_stats.AliasRefused++;
+    kit_note("outside map refused: page already mapped", (ULONGLONG)page_array[0], (ULONGLONG)(ULONG_PTR)page);
+    kit_note("outside map refused: home of pfn, requested va", (ULONGLONG)kit_root_of_pfn(page_array[0])->Home[kit_pfn_index(page_array[0])], (ULONGLONG)(ULONG_PTR)page);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
   }
-  {
-    LARGE_INTEGER f, c0, c1;
-    BOOL fresh = TRUE;
+  for (i = 0; i < count; i++) {
+    if (!kit_outside_release_va(page + ((SIZE_T)i << KIT_PAGE_SHIFT))) return FALSE;
+  }
+  QueryPerformanceCounter(&c0);
+  if (!kit_commit_run_in_placeholder(span, page, (SIZE_T)count << KIT_PAGE_SHIFT)) return FALSE;
+  if (alias) {
     for (i = 0; i < count; i++) {
       KIT_ROOT *owner = kit_root_of_pfn(page_array[i]);
       ULONG_PTR k = kit_pfn_index(page_array[i]);
-      if (owner->Store[k] || owner->HasData[k]) {
-        fresh = FALSE;
-        break;
+      PUCHAR at = page + ((SIZE_T)i << KIT_PAGE_SHIFT);
+      PUCHAR src = owner->Home[k] ? (PUCHAR)owner->Home[k] : owner->Store[k];
+      if (src && src != at) {
+        memcpy(at, src, (SIZE_T)KIT_PAGE);
+        kit_count_copy();
+      } else if (!src) RtlZeroMemory(at, (SIZE_T)KIT_PAGE);
+      if (!kit_outside_put(at, page_array[i])) {
+        kit_report_failure("outside alias: page table full", ERROR_NOT_ENOUGH_MEMORY);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
       }
-    }
-    QueryPerformanceCounter(&c0);
-    if (!kit_commit_run_in_placeholder(span, page, (SIZE_T)count << KIT_PAGE_SHIFT)) return FALSE;
-    if (!fresh) {
-      for (i = 0; i < count; i++) kit_fill_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i]);
-    } else {
-      for (i = 0; i < count; i++) kit_mark_fresh_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i]);
+      g_stats.AliasMirrors++;
+      g_stats.Maps++;
     }
     QueryPerformanceCounter(&c1);
     QueryPerformanceFrequency(&f);
-    kit_note("virtual map run: pages, fresh, ms*1000", (ULONGLONG)count, (ULONGLONG)(fresh ? 1 : 0));
-    kit_note("virtual map run ms*1000", (ULONGLONG)(((c1.QuadPart - c0.QuadPart) * 1000000) / f.QuadPart), (ULONGLONG)(ULONG_PTR)page);
+    kit_note("outside alias copy: pages", (ULONGLONG)count, (ULONGLONG)(ULONG_PTR)page);
+    kit_note("outside alias copy ms*1000", (ULONGLONG)(((c1.QuadPart - c0.QuadPart) * 1000000) / f.QuadPart), (ULONGLONG)(ULONG_PTR)page);
+    return TRUE;
   }
+  for (i = 0; i < count; i++) {
+    KIT_ROOT *owner = kit_root_of_pfn(page_array[i]);
+    ULONG_PTR k = kit_pfn_index(page_array[i]);
+    if (owner->Store[k] || owner->HasData[k]) {
+      fresh = FALSE;
+      break;
+    }
+  }
+  if (!fresh) {
+    for (i = 0; i < count; i++) kit_fill_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i]);
+  } else {
+    for (i = 0; i < count; i++) kit_mark_fresh_outside(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i]);
+  }
+  for (i = 0; i < count; i++) {
+    if (!kit_outside_put(page + ((SIZE_T)i << KIT_PAGE_SHIFT), page_array[i])) {
+      kit_report_failure("outside map: page table full", ERROR_NOT_ENOUGH_MEMORY);
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return FALSE;
+    }
+  }
+  QueryPerformanceCounter(&c1);
+  QueryPerformanceFrequency(&f);
+  kit_note("virtual map run: pages, fresh, ms*1000", (ULONGLONG)count, (ULONGLONG)(fresh ? 1 : 0));
+  kit_note("virtual map run ms*1000", (ULONGLONG)(((c1.QuadPart - c0.QuadPart) * 1000000) / f.QuadPart), (ULONGLONG)(ULONG_PTR)page);
   return TRUE;
 }
 

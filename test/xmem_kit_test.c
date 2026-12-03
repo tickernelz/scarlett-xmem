@@ -902,6 +902,28 @@ int main(int argc, char **argv) {
     CHECK(poa(res4 + PAGE) == sw[0] && rs((ULONG_PTR)poa(res4 + PAGE)) == res4 + PAGE, "  the next slot reports the other token");
     CHECK(mpp(res4, 1, NULL) == res4 && poa(res4) == 0, "page_of_address of an unmapped slot is 0");
     CHECK(mpp(res4, 2, NULL) == res4, "  unmap the rest"); }
+  { PUCHAR out1 = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    PUCHAR out2 = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+    ULONG_PTR oa[6], on = 6;
+    CHECK(out1 && out2, "outside span: two 32 GiB placeholders");
+    CHECK(app(0, &on, oa) && on == 6, "outside span: six tokens");
+    CHECK(mpp(out1, 4, oa) == out1, "outside span: first map");
+    CHECK(poa(out1) == oa[0] && poa(out1 + 3 * PAGE) == oa[3], "outside span: page_of_address resolves the mapped pages");
+    out1[7] = 0x5A;
+    CHECK(mpp(out1 + 8 * PAGE, 2, oa + 4) == out1 + 8 * PAGE, "outside span: a second map in the same span after the first");
+    if (mirror_mode) {
+      PUCHAR alias = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
+      ULONG_PTR one = oa[0];
+      int same = 1;
+      CHECK(alias && mpp(alias, 1, &one) == alias, "outside span: an already mapped token maps into a second span");
+      for (i = 0; i < PAGE; i++) if (alias[i] != out1[i]) { same = 0; break; }
+      CHECK(same, "outside span: the alias page equals the canonical page");
+      CHECK(poa(alias) == oa[0] && rs((ULONG_PTR)poa(alias)) == out1, "outside span: the alias reports the token and the canonical va");
+      CHECK(mpp(alias, 1, NULL) == alias && poa(alias) == 0, "outside span: unmap the alias");
+    }
+    CHECK(mpp(out1 + 8 * PAGE, 2, NULL) == out1 + 8 * PAGE, "outside span: unmap the second run");
+    CHECK(mpp(out1, 4, NULL) == out1, "outside span: unmap the first run");
+    CHECK(poa(out1) == 0, "outside span: page_of_address of an unmapped page is 0"); }
   rc = 0;
 fail:
   (void)i; (void)s;

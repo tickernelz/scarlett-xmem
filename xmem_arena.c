@@ -443,33 +443,30 @@ static PVOID kit_replace_placeholder_piece(PUCHAR at, SIZE_T size, BOOL commit, 
     return NULL;
   }
   while (covered < size) {
-    SIZE_T piece_start;
     SIZE_T piece_size;
     SIZE_T take;
+    PVOID p;
     if (!VirtualQuery(at + covered, &head, sizeof head)) return NULL;
-    piece_start = covered;
     piece_size = head.RegionSize;
-    take = piece_size < size - piece_start ? piece_size : size - piece_start;
+    take = piece_size < size - covered ? piece_size : size - covered;
     if (take < piece_size) {
-      if (!VirtualFree(at + piece_start, take, XMEM_MEM_RELEASE | XMEM_MEM_PRESERVE_PLACEHOLDER)) {
+      if (!VirtualFree(at + covered, take, XMEM_MEM_RELEASE | XMEM_MEM_PRESERVE_PLACEHOLDER)) {
         kit_report_failure("replace: split placeholder piece", GetLastError());
         return NULL;
       }
     }
-    covered += take;
-  }
-  covered = 0;
-  while (covered < size) {
-    PVOID p;
-    if (!VirtualQuery(at + covered, &head, sizeof head)) return NULL;
-    p = kit_virtual_alloc2(at + covered, head.RegionSize, XMEM_MEM_RESERVE | (commit ? XMEM_MEM_COMMIT : 0) | XMEM_MEM_REPLACE_PLACEHOLDER, commit ? protection : PAGE_NOACCESS, NULL);
+    p = kit_virtual_alloc2(at + covered, take, XMEM_MEM_RESERVE | (commit ? XMEM_MEM_COMMIT : 0) | XMEM_MEM_REPLACE_PLACEHOLDER, commit ? protection : PAGE_NOACCESS, NULL);
     if (p != at + covered) {
       kit_report_failure("replace: VirtualAlloc2 MEM_REPLACE_PLACEHOLDER", GetLastError());
       return NULL;
     }
-    covered += head.RegionSize;
+    covered += take;
   }
   return at;
+}
+
+BOOL kit_commit_placeholder_range(PUCHAR at, SIZE_T size, DWORD protection) {
+  return kit_replace_placeholder_piece(at, size, TRUE, protection) != NULL;
 }
 
 static PVOID kit_reserve_in_root(KIT_ROOT *r, SIZE_T size, DWORD allocation_type) {
