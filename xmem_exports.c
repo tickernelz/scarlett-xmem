@@ -17,7 +17,7 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_is_physical_address(PVOID address) {
 __declspec(dllexport) ULONG_PTR WINAPI xmem_kit_page_of_address(PVOID address) {
   KIT_ROOT *r = kit_root_of_addr(address);
   if (!r) return 0;
-  return r->PfnBase + kit_slot_of(r, (PUCHAR)address) + 1;
+  return (r->PfnBase + kit_slot_of(r, (PUCHAR)address) + 1) * KIT_PFN_GRANULE;
 }
 
 __declspec(dllexport) SIZE_T WINAPI xmem_kit_page_size(VOID) {

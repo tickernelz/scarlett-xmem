@@ -39,7 +39,7 @@ Every XMem call is answered from that model. A request larger than the arena ret
 | Page mapping | Map, unmap and remap with the contents following the page; scatter; a real alias is refused by default, the mirror is opt-in |
 | Adopted windows | 8 slots growing to 64, released from the game's own `VirtualFree` |
 | Budget guard | Off by default; `XMEM_KIT_BUDGET_MB=338` arms it, and a trip exits 77 with one line |
-| CPU host test | 99 checks pass in the default run; 139 with the mirror or eager mode, 155 with the 6,720-page bench, 231 with adaptive |
+| CPU host test | 109 checks pass in the default run; 149 with the mirror or eager mode, 165 with the 6,720-page bench, 241 with adaptive |
 
 The arena probe proves the GPU sees CPU writes through a window heap (`Aliased 9/9`, negative control passes). The game's own canary on the same heap still reported `gpu_alias=0`, and the blocker at that point was outside this repository, in the graphics shim's descriptor translation. [docs/measurements.md](docs/measurements.md) lists every measured number and the run that produced it.
 
@@ -55,7 +55,7 @@ bash build.sh
 bash test.sh
 ```
 
-`build.sh` writes `xmem.dll`, `libxmem_kit.a` and the export tables; two builds in a row give the same sha256. `test.sh` boots a Wine prefix under `./.test-prefix` (gitignored) and runs the host test; the pass line is `RESULT: ALL PASSED (99 checks)`. [docs/build-and-test.md](docs/build-and-test.md) lists every mode and check count.
+`build.sh` writes `xmem.dll`, `libxmem_kit.a` and the export tables; two builds in a row give the same sha256. `test.sh` boots a Wine prefix under `./.test-prefix` (gitignored) and runs the host test; the pass line is `RESULT: ALL PASSED (109 checks)`. [docs/build-and-test.md](docs/build-and-test.md) lists every mode and check count.
 
 ## `04 / documentation`
 

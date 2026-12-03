@@ -28,6 +28,7 @@ typedef BOOL (WINAPI *FN_Budget)(UINT64, UINT64);
 typedef PVOID (WINAPI *FN_AllocDefault)(SIZE_T, ULONGLONG);
 typedef VOID (WINAPI *FN_FreeDefault)(PVOID, ULONGLONG);
 typedef BOOL (WINAPI *FN_IsPhysical)(PVOID);
+typedef ULONG_PTR (WINAPI *FN_PageOfAddress)(PVOID);
 
 #define PAGE 0x10000ULL
 #define XMEM_MAPPABLE 0x20ULL
@@ -201,7 +202,7 @@ int main(int argc, char **argv) {
   const char *dll = argc > 1 ? argv[1] : "xmem.dll";
   HMODULE m = LoadLibraryA(dll);
   FN_VirtualAlloc va; FN_AllocatePhysicalPages app; FN_MapPhysicalPages mpp; FN_MapScatter mps; FN_FreePhysicalPages fpp; FN_Resolve rs;
-  FN_WindowOf wof; FN_WindowAt wat; FN_WindowCount wcount; FN_WindowAdopt wadopt; FN_AdoptedCount acount;
+  FN_WindowOf wof; FN_WindowAt wat; FN_WindowCount wcount; FN_WindowAdopt wadopt; FN_AdoptedCount acount; FN_PageOfAddress poa;
   FN_AdoptStats astats; FN_Release wrelease; FN_ReleaseWatch wwatch;
   PUCHAR res = NULL, res2 = NULL;
   ULONG_PTR pfn[300], n, i;
@@ -227,7 +228,8 @@ int main(int argc, char **argv) {
   astats = (FN_AdoptStats)(void (*)(void))GetProcAddress(m, "xmem_kit_window_adopt_stats");
   wrelease = (FN_Release)(void (*)(void))GetProcAddress(m, "xmem_kit_window_release");
   wwatch = (FN_ReleaseWatch)(void (*)(void))GetProcAddress(m, "xmem_kit_window_release_watch");
-  REQUIRE(va && app && mpp && mps && fpp && rs && wof && wat && wcount && wadopt && acount && astats && wrelease && wwatch, "all exports resolve");
+  poa = (FN_PageOfAddress)(void (*)(void))GetProcAddress(m, "xmem_kit_page_of_address");
+  REQUIRE(va && app && mpp && mps && fpp && rs && wof && wat && wcount && wadopt && acount && astats && wrelease && wwatch && poa, "all exports resolve");
   CHECK(wcount() == 0 && !wat(0, &w), "no active window before anything is mapped");
   CHECK(wof(0, &w) == FALSE, "window_of is FALSE before mapping");
   { PVOID ab = (PVOID)(ULONG_PTR)0; SIZE_T as = 0; FN_ArenaBase fb = (FN_ArenaBase)(void (*)(void))GetProcAddress(m, "xmem_kit_arena_base"); FN_ArenaSize fs = (FN_ArenaSize)(void (*)(void))GetProcAddress(m, "xmem_kit_arena_size");
@@ -253,6 +255,7 @@ int main(int argc, char **argv) {
   CHECK(wat(0, &w) && w.Index == 0, "window_at(0)");
   res[32 * PAGE + 7] = 0x5A;
   CHECK(rs((ULONG_PTR)pfn[32]) == res + 32 * PAGE, "resolve(pfn) == the VA it is mapped to (token, not identity)");
+  CHECK(poa(res + 32 * PAGE) == pfn[32] && rs((ULONG_PTR)poa(res + 32 * PAGE)) == res + 32 * PAGE, "page_of_address(va) == the token mapped there, and resolve takes it back (not a dense page number)");
   CHECK(mpp(res + 32 * PAGE, 1, NULL) == res + 32 * PAGE, "unmap page 32");
   CHECK(state_of(res + 32 * PAGE) == MEM_COMMIT, "  VA stays committed (window is one region)");
   { ULONG_PTR one[1]; one[0] = pfn[32];
