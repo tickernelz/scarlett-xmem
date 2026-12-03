@@ -904,8 +904,11 @@ int main(int argc, char **argv) {
     CHECK(VirtualAlloc(piece, PAGE, MEM_COMMIT, PAGE_READWRITE) == piece, "grow: only the first 64 KiB is committed");
     CHECK(wadopt(at, PAGE), "grow: the committed part is adopted");
     CHECK(!wof(at + 2 * PAGE, &w), "grow: the uncommitted part is outside the window");
+    CHECK(wwatch(watch_released), "grow: a window release watcher registers before the extend");
+    g_watch_base = 0; g_watch_size = 0; g_watch_calls = 0;
     CHECK(VirtualAlloc(piece, 4 * PAGE, MEM_COMMIT, PAGE_READWRITE) == piece, "grow: the rest of the allocation is committed");
     CHECK(wadopt(at, 4 * PAGE), "grow: re-adopting the allocation with its full extent reports success");
+    CHECK(g_watch_calls == 1 && g_watch_base == at && g_watch_size == PAGE, "grow: the watcher is told the old part base and size");
     CHECK(wof(at + 2 * PAGE, &w) && w.Base == at && w.Size == 4 * PAGE, "grow: the window now covers the whole allocation");
     CHECK(VirtualFree(piece, 0, MEM_RELEASE) && acount() == a0, "grow: the free removes the grown window");
   }

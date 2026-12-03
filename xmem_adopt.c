@@ -13,6 +13,7 @@ static VOID kit_fill_window(KIT_ROOT *r, ULONG_PTR window, KIT_WINDOW *out) {
 #define KIT_ADOPTED_INITIAL               8
 #define KIT_ADOPTED_LIMIT                 1024
 #define KIT_ADOPTED_ENV                   "XMEM_KIT_ADOPT_CAP"
+#define KIT_ADOPT_BATCH                   32
 
 
 KIT_ADOPTED *g_adopted;
@@ -93,17 +94,15 @@ VOID kit_adopt_init_note(VOID) {
 
 static ULONG kit_adopted_reap_locked(KIT_ADOPT_FREED *out, ULONG max) {
   ULONG i, n = 0;
-  for (i = 0; i < g_adopted_cap; i++) {
+  for (i = 0; i < g_adopted_cap && n < max; i++) {
     MEMORY_BASIC_INFORMATION mbi;
     if (!g_adopted[i].Active) continue;
     memset(&mbi, 0, sizeof mbi);
     if (VirtualQuery((LPCVOID)(ULONG_PTR)g_adopted[i].Region, &mbi, sizeof mbi) &&
         (ULONG_PTR)mbi.AllocationBase == (ULONG_PTR)g_adopted[i].Region &&
         mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE) continue;
-    if (n < max) {
-      out[n].Base = g_adopted[i].Base;
-      out[n].Size = g_adopted[i].Size;
-    }
+    out[n].Base = g_adopted[i].Base;
+    out[n].Size = g_adopted[i].Size;
     n++;
     g_adopted[i].Active = FALSE;
     if (g_adopted_live) g_adopted_live--;
@@ -168,7 +167,7 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
   UINT64 step;
   MEMORY_BASIC_INFORMATION mbi;
   UINT64 at, bytes, left;
-  KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
+  KIT_ADOPT_FREED freed[KIT_ADOPT_BATCH];
   ULONG freed_n = 0;
   BOOL ok = FALSE;
   if (!allocation_base || !region_size) {
@@ -213,17 +212,41 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
         kit_note_adopted("adopt: already adopted", allocation_base, region_size, KIT_ROOTS + (UINT32)i);
         return TRUE;
       }
-      for (j = 0; j < g_adopted_cap; j++) {
-        if (!g_adopted[j].Active || g_adopted[j].Region != allocation_base) continue;
-        g_adopted[j].Active = FALSE;
-        if (g_adopted_live) g_adopted_live--;
+      ULONG need = g_adopted_live - kept + parts;
+      if (need > kit_adopted_limit()) {
+        LeaveCriticalSection(&g_lock);
+        InterlockedIncrement(&g_adopt_refused_full);
+        kit_note_adopted("adopt refused (table full, the window keeps its old extent)", allocation_base, region_size, (UINT32)kept);
+        kit_note_adopt_stats("table full");
+        return FALSE;
+      }
+      if (!kit_adopted_reserve_locked(need)) {
+        LeaveCriticalSection(&g_lock);
+        kit_note_adopted("adopt refused (table alloc, the window keeps its old extent)", allocation_base, region_size, (UINT32)kept);
+        return FALSE;
       }
       kit_note_adopted("adopt: extending a window that did not cover its allocation", allocation_base, region_size, (UINT32)kept);
+      for (;;) {
+        ULONG batch = 0;
+        for (j = 0; j < g_adopted_cap && batch < KIT_ADOPT_BATCH; j++) {
+          if (!g_adopted[j].Active || g_adopted[j].Region != allocation_base) continue;
+          freed[batch].Base = g_adopted[j].Base;
+          freed[batch].Size = g_adopted[j].Size;
+          batch++;
+          g_adopted[j].Active = FALSE;
+          if (g_adopted_live) g_adopted_live--;
+          g_adopted_released++;
+        }
+        if (!batch) break;
+        LeaveCriticalSection(&g_lock);
+        kit_adopted_notify(freed, batch);
+        EnterCriticalSection(&g_lock);
+      }
       break;
     }
   }
   if (g_adopted_cap - g_adopted_live < parts || g_adopted_live + parts > kit_adopted_limit())
-    freed_n = kit_adopted_reap_locked(freed, KIT_ADOPTED_LIMIT);
+    freed_n = kit_adopted_reap_locked(freed, KIT_ADOPT_BATCH);
   if (g_adopted_live + parts > kit_adopted_limit()) {
     InterlockedIncrement(&g_adopt_refused_full);
     kit_note_adopted("adopt refused (table full)", allocation_base, region_size, 0);
@@ -263,15 +286,19 @@ done:
 }
 
 __declspec(dllexport) BOOL WINAPI xmem_kit_window_release(UINT64 base, UINT64 size) {
-  KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
+  KIT_ADOPT_FREED freed[KIT_ADOPT_BATCH];
   ULONG n;
   if (!base) return FALSE;
   if (!kit_ready()) return FALSE;
   InterlockedIncrement(&g_release_calls);
-  EnterCriticalSection(&g_lock);
-  n = kit_adopted_release_locked(base, size, freed, KIT_ADOPTED_LIMIT);
-  LeaveCriticalSection(&g_lock);
-  kit_adopted_notify(freed, n);
+  for (;;) {
+    EnterCriticalSection(&g_lock);
+    n = kit_adopted_release_locked(base, size, freed, KIT_ADOPT_BATCH);
+    LeaveCriticalSection(&g_lock);
+    if (!n) break;
+    kit_adopted_notify(freed, n);
+    if (n < KIT_ADOPT_BATCH) break;
+  }
   return TRUE;
 }
 
@@ -388,14 +415,19 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW 
 }
 
 static ULONG kit_adopted_release_now(UINT64 base, UINT64 size) {
-  KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
-  ULONG n;
+  KIT_ADOPT_FREED freed[KIT_ADOPT_BATCH];
+  ULONG total = 0, n;
   if (!g_adopted || !g_adopted_cap) return 0;
-  EnterCriticalSection(&g_lock);
-  n = kit_adopted_release_locked(base, size, freed, KIT_ADOPTED_LIMIT);
-  LeaveCriticalSection(&g_lock);
-  kit_adopted_notify(freed, n);
-  return n;
+  for (;;) {
+    EnterCriticalSection(&g_lock);
+    n = kit_adopted_release_locked(base, size, freed, KIT_ADOPT_BATCH);
+    LeaveCriticalSection(&g_lock);
+    if (!n) break;
+    kit_adopted_notify(freed, n);
+    total += n;
+    if (n < KIT_ADOPT_BATCH) break;
+  }
+  return total;
 }
 
 static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type) {
