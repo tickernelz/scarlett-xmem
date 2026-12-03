@@ -22,6 +22,13 @@ static UINT32 g_adopted_regions;
 static UINT32 g_adopted_windows;
 static UINT32 g_adopted_released;
 static UINT32 g_adopted_peak;
+static volatile LONG g_adopt_calls;
+static volatile LONG g_adopt_refused_full;
+static volatile LONG g_release_calls;
+static volatile LONG g_free_calls;
+static volatile LONG g_free_releases;
+static volatile LONG g_free_decommits;
+static volatile LONG g_free_nomatch;
 static KIT_WINDOW_RELEASED g_adopted_watch;
 static KIT_VIRTUAL_FREE g_virtual_free;
 static volatile LONG g_virtual_free_state;
@@ -54,12 +61,20 @@ static VOID kit_note_adopt_slots(const char *tag, UINT64 slots, UINT64 live) {
 }
 
 static VOID kit_note_adopt_stats(const char *tag) {
-  char line[224];
+  char line[352];
   int n = _snprintf_s(line, sizeof(line), _TRUNCATE,
-    "[xmem_kit] adopt stats %s live=%u regions=%u windows=%u released=%u peak=%u cap=%u limit=%u",
+    "[xmem_kit] adopt stats %s live=%u regions=%u windows=%u released=%u peak=%u cap=%u limit=%u calls=%ld refused_full=%ld release_calls=%ld free_calls=%ld free_release=%ld free_decommit=%ld free_nomatch=%ld",
     tag, (unsigned)g_adopted_live, (unsigned)g_adopted_regions, (unsigned)g_adopted_windows,
-    (unsigned)g_adopted_released, (unsigned)g_adopted_peak, (unsigned)g_adopted_cap, (unsigned)kit_adopted_limit());
+    (unsigned)g_adopted_released, (unsigned)g_adopted_peak, (unsigned)g_adopted_cap, (unsigned)kit_adopted_limit(),
+    (long)InterlockedCompareExchange(&g_adopt_calls, 0, 0), (long)InterlockedCompareExchange(&g_adopt_refused_full, 0, 0),
+    (long)InterlockedCompareExchange(&g_release_calls, 0, 0), (long)InterlockedCompareExchange(&g_free_calls, 0, 0),
+    (long)InterlockedCompareExchange(&g_free_releases, 0, 0), (long)InterlockedCompareExchange(&g_free_decommits, 0, 0),
+    (long)InterlockedCompareExchange(&g_free_nomatch, 0, 0));
   if (n > 0) OutputDebugStringA(line);
+}
+
+VOID kit_adopt_init_note(VOID) {
+  kit_note_adopt_stats("init");
 }
 
 static ULONG kit_adopted_reap_locked(KIT_ADOPT_FREED *out, ULONG max) {
@@ -147,6 +162,7 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
     return FALSE;
   }
   if (!kit_ready()) return FALSE;
+  InterlockedIncrement(&g_adopt_calls);
   memset(&mbi, 0, sizeof(mbi));
   if (!VirtualQuery((LPCVOID)(ULONG_PTR)allocation_base, &mbi, sizeof(mbi))) {
     kit_note_adopted("adopt refused: VirtualQuery failed", allocation_base, (ULONGLONG)GetLastError(), 0);
@@ -179,6 +195,7 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
   if (g_adopted_cap - g_adopted_live < parts || g_adopted_live + parts > kit_adopted_limit())
     freed_n = kit_adopted_reap_locked(freed, KIT_ADOPTED_LIMIT);
   if (g_adopted_live + parts > kit_adopted_limit()) {
+    InterlockedIncrement(&g_adopt_refused_full);
     kit_note_adopted("adopt refused (table full)", allocation_base, region_size, 0);
     kit_note_adopt_stats("table full");
     goto done;
@@ -201,7 +218,10 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_adopt(UINT64 allocation_base, 
     g_adopted[i].Active = TRUE;
     g_adopted_live++;
     g_adopted_windows++;
-    if (g_adopted_live > g_adopted_peak) g_adopted_peak = g_adopted_live;
+    if (g_adopted_live > g_adopted_peak) {
+      g_adopted_peak = g_adopted_live;
+      if ((g_adopted_live & (g_adopted_live - 1)) == 0) kit_note_adopt_stats("peak");
+    }
     kit_note_adopted(bytes < region_size ? "adopted part" : "adopted", at, bytes, KIT_ROOTS + (UINT32)i);
   }
   g_adopted_regions++;
@@ -217,6 +237,7 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_release(UINT64 base, UINT64 si
   ULONG n;
   if (!base) return FALSE;
   if (!kit_ready()) return FALSE;
+  InterlockedIncrement(&g_release_calls);
   EnterCriticalSection(&g_lock);
   n = kit_adopted_release_locked(base, size, freed, KIT_ADOPTED_LIMIT);
   LeaveCriticalSection(&g_lock);
@@ -336,27 +357,38 @@ __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW 
   return TRUE;
 }
 
-static VOID kit_adopted_release_now(UINT64 base, UINT64 size) {
+static ULONG kit_adopted_release_now(UINT64 base, UINT64 size) {
   KIT_ADOPT_FREED freed[KIT_ADOPTED_LIMIT];
   ULONG n;
-  if (!g_adopted || !g_adopted_cap) return;
+  if (!g_adopted || !g_adopted_cap) return 0;
   EnterCriticalSection(&g_lock);
   n = kit_adopted_release_locked(base, size, freed, KIT_ADOPTED_LIMIT);
   LeaveCriticalSection(&g_lock);
   kit_adopted_notify(freed, n);
+  return n;
 }
 
 static BOOL WINAPI kit_virtual_free_hook(PVOID address, SIZE_T size, DWORD type) {
   BOOL ok;
+  ULONG matched = 0;
+  LONG calls;
   if (!g_virtual_free) {
     SetLastError(ERROR_INVALID_FUNCTION);
     return FALSE;
   }
   ok = g_virtual_free(address, size, type);
+  calls = InterlockedIncrement(&g_free_calls);
   if (ok && address && g_state == KIT_STATE_READY) {
-    if (type & XMEM_MEM_RELEASE) kit_adopted_release_now((UINT64)(ULONG_PTR)address, 0);
-    else if (type & XMEM_MEM_DECOMMIT) kit_adopted_release_now((UINT64)(ULONG_PTR)address, (UINT64)size);
+    if (type & XMEM_MEM_RELEASE) {
+      InterlockedIncrement(&g_free_releases);
+      matched = kit_adopted_release_now((UINT64)(ULONG_PTR)address, 0);
+    } else if (type & XMEM_MEM_DECOMMIT) {
+      InterlockedIncrement(&g_free_decommits);
+      matched = kit_adopted_release_now((UINT64)(ULONG_PTR)address, (UINT64)size);
+    }
   }
+  if (ok && !matched) InterlockedIncrement(&g_free_nomatch);
+  if ((calls & (calls - 1)) == 0) kit_note_adopt_stats("free calls");
   return ok;
 }
 

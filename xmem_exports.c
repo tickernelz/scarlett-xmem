@@ -249,6 +249,7 @@ static BOOL kit_initialize(void) {
   kit_bind_kernelbase();
   kit_resolve_title_hooks();
   kit_hook_title_virtual_free();
+  kit_adopt_init_note();
   {
     char mode[16];
     DWORD n = GetEnvironmentVariableA("XMEM_KIT_ALIAS", mode, sizeof mode);

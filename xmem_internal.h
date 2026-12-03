@@ -262,6 +262,7 @@ __declspec(dllexport) UINT32 WINAPI xmem_kit_window_count(VOID);
 __declspec(dllexport) UINT32 WINAPI xmem_kit_window_adopted_count(VOID);
 __declspec(dllexport) BOOL WINAPI xmem_kit_window_of(UINT64 address, KIT_WINDOW *out);
 BOOL kit_hook_title_virtual_free(VOID);
+VOID kit_adopt_init_note(VOID);
 BOOL kit_hook_title_read_file(VOID);
 BOOL kit_alias_touches(PVOID at, SIZE_T bytes);
 ULONG_PTR kit_alias_prepare_write(PVOID at, SIZE_T bytes, BOOL skip_covered);
