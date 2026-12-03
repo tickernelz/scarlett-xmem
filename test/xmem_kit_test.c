@@ -45,7 +45,9 @@ static int g_checks;
 static UINT64 g_watch_base;
 static UINT64 g_watch_size;
 static int g_watch_calls;
-static VOID WINAPI watch_released(UINT64 base, UINT64 size) { g_watch_base = base; g_watch_size = size; g_watch_calls++; }
+static UINT64 g_watch_seen[64];
+static int g_watch_seen_n;
+static VOID WINAPI watch_released(UINT64 base, UINT64 size) { g_watch_base = base; g_watch_size = size; g_watch_calls++; if (g_watch_seen_n < 64) g_watch_seen[g_watch_seen_n++] = base; }
 #define CHECK(c, msg) do { if (!(c)) { printf("FAIL %s (line %d, err=%lu)\n", msg, __LINE__, GetLastError()); goto fail; } g_checks++; printf("ok   %s\n", msg); } while (0)
 #define REQUIRE(c, msg) do { if (!(c)) { printf("FAIL %s (line %d)\n", msg, __LINE__); return 2; } } while (0)
 
@@ -883,6 +885,60 @@ int main(int argc, char **argv) {
     CHECK(astats(&live, &regs, &wins, &rel) && live == a0 + 10 && wins >= 10, "growth: stats report the live windows");
     for (i = 0; i < 10; i++) VirtualFree(regions[i], 0, MEM_RELEASE);
     CHECK(acount() == a0, "growth: every free removes its slot");
+  }
+  {
+    PVOID wide[40];
+    UINT64 lo = 0, hi = 0, base;
+    UINT32 i, a0 = acount(), seen = 0;
+    int all = 1, j;
+    for (i = 0; i < 40; i++) wide[i] = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    for (i = 0; i < 40 && all; i++) {
+      all = wadopt((UINT64)(ULONG_PTR)wide[i], 4 * PAGE) != 0;
+      if (!all) break;
+      base = (UINT64)(ULONG_PTR)wide[i];
+      if (!lo || base < lo) lo = base;
+      if (base + 4 * PAGE > hi) hi = base + 4 * PAGE;
+    }
+    CHECK(all && acount() == a0 + 40, "release range: forty windows are live");
+    CHECK(wwatch(watch_released), "release range: the watcher registers");
+    g_watch_base = 0; g_watch_size = 0; g_watch_calls = 0; g_watch_seen_n = 0;
+    CHECK(wrelease(lo, hi - lo), "release range: one call spans more windows than one notify batch");
+    CHECK(acount() == a0, "release range: every window in the range is released");
+    CHECK(g_watch_calls == 40, "release range: the watcher is called once per released window");
+    for (i = 0; i < 40; i++) {
+      base = (UINT64)(ULONG_PTR)wide[i];
+      for (j = 0; j < g_watch_seen_n; j++) if (g_watch_seen[j] == base) { seen++; break; }
+    }
+    CHECK(seen == 40, "release range: every released window reaches the watcher with its own base");
+    for (i = 0; i < 40; i++) VirtualFree(wide[i], 0, MEM_RELEASE);
+  }
+  {
+    PVOID many[65];
+    UINT32 i, a0 = acount();
+    int all = 1;
+    for (i = 0; i < 65; i++) many[i] = VirtualAlloc(NULL, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    for (i = 0; i < 65 && all; i++) all = wadopt((UINT64)(ULONG_PTR)many[i], 4 * PAGE) != 0;
+    CHECK(all, "demand: sixty-five live regions are all adopted");
+    CHECK(acount() == a0 + 65, "demand: every one of the sixty-five regions holds a window");
+    for (i = 0; i < 65; i++) VirtualFree(many[i], 0, MEM_RELEASE);
+    CHECK(acount() == a0, "demand: every free removes its slot");
+  }
+  {
+    UINT32 a0 = acount();
+    UINT64 at;
+    PVOID piece = VirtualAlloc(NULL, 4 * PAGE, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(piece != NULL, "grow: a reservation for a partially committed window exists");
+    at = (UINT64)(ULONG_PTR)piece;
+    CHECK(VirtualAlloc(piece, PAGE, MEM_COMMIT, PAGE_READWRITE) == piece, "grow: only the first 64 KiB is committed");
+    CHECK(wadopt(at, PAGE), "grow: the committed part is adopted");
+    CHECK(!wof(at + 2 * PAGE, &w), "grow: the uncommitted part is outside the window");
+    CHECK(wwatch(watch_released), "grow: a window release watcher registers before the extend");
+    g_watch_base = 0; g_watch_size = 0; g_watch_calls = 0;
+    CHECK(VirtualAlloc(piece, 4 * PAGE, MEM_COMMIT, PAGE_READWRITE) == piece, "grow: the rest of the allocation is committed");
+    CHECK(wadopt(at, 4 * PAGE), "grow: re-adopting the allocation with its full extent reports success");
+    CHECK(g_watch_calls == 1 && g_watch_base == at && g_watch_size == PAGE, "grow: the watcher is told the old part base and size");
+    CHECK(wof(at + 2 * PAGE, &w) && w.Base == at && w.Size == 4 * PAGE, "grow: the window now covers the whole allocation");
+    CHECK(VirtualFree(piece, 0, MEM_RELEASE) && acount() == a0, "grow: the free removes the grown window");
   }
   { PUCHAR res3 = (PUCHAR)va(NULL, 4 * PAGE, 0x42000, XMEM_32BIT, 0x1);
     ULONG_PTR two[2], n2 = 2;

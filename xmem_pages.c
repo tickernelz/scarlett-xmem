@@ -369,6 +369,7 @@ VOID kit_phys_shutdown(void) {
 }
 
 __declspec(dllexport) BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR number_of_pages, PULONG_PTR page_array) {
+  InterlockedIncrement(&g_xmem_free_physical_calls);
   ULONG_PTR i;
   KIT_ROOT *r;
   if (!kit_ready()) return FALSE;
