@@ -275,6 +275,7 @@ int main(int argc, char **argv) {
     CHECK(flush != NULL, "mirror: xmem_kit_alias_flush resolves");
     for (k = 0; k < PAGE; k++) res[k] = (UCHAR)(k * 7 + 3);
     CHECK(mpp(res2, 1, pfn) == res2, "mirror: second VA of an already mapped pfn accepted");
+    CHECK(poa(res2) == pfn[0] && rs((ULONG_PTR)poa(res2)) == res && res != res2, "mirror: the alias slot reports the token, resolve returns the canonical VA");
     for (k = 0; k < PAGE; k++) if (res2[k] != res[k]) { same = 0; break; }
     CHECK(same, "mirror: page read after lazy fill equals the canonical source, 65536 bytes");
     ((FN_Stats)(void (*)(void))GetProcAddress(m, "xmem_kit_stats"))(&st);
