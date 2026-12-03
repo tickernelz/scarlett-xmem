@@ -7,6 +7,8 @@
 typedef PVOID (WINAPI *FN_VirtualAlloc)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
 typedef BOOL (WINAPI *FN_AllocatePhysicalPages)(ULONGLONG, PULONG_PTR, PULONG_PTR);
 typedef PVOID (WINAPI *FN_MapPhysicalPages)(PVOID, ULONG_PTR, PULONG_PTR);
+typedef PVOID (WINAPI *FN_Place)(PVOID, ULONG_PTR, PULONG_PTR);
+typedef BOOL (WINAPI *FN_Unplace)(PVOID, ULONG_PTR);
 typedef BOOL (WINAPI *FN_MapScatter)(PVOID *, ULONG_PTR, PULONG_PTR);
 typedef BOOL (WINAPI *FN_FreePhysicalPages)(ULONG_PTR, PULONG_PTR);
 typedef PVOID (WINAPI *FN_Resolve)(ULONG_PTR);
@@ -902,6 +904,17 @@ int main(int argc, char **argv) {
     CHECK(poa(res4 + PAGE) == sw[0] && rs((ULONG_PTR)poa(res4 + PAGE)) == res4 + PAGE, "  the next slot reports the other token");
     CHECK(mpp(res4, 1, NULL) == res4 && poa(res4) == 0, "page_of_address of an unmapped slot is 0");
     CHECK(mpp(res4, 2, NULL) == res4, "  unmap the rest"); }
+  { PUCHAR plain = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, 0, 0x4);
+    FN_Place place = (FN_Place)(void (*)(void))GetProcAddress(m, "xmem_kit_place_pages");
+    FN_Unplace unplace = (FN_Unplace)(void (*)(void))GetProcAddress(m, "xmem_kit_unplace_pages");
+    ULONG_PTR pp[2], pn = 2;
+    CHECK(plain && place && unplace, "place: a non-mappable span and the exports");
+    CHECK(app(0, &pn, pp) && pn == 2, "place: two tokens");
+    CHECK(mpp(plain, 2, pp) == NULL, "place: XMemMapPhysicalPages refuses a non-mappable span");
+    CHECK(place(plain, 2, pp) == plain, "place: the kit export maps into a non-mappable span");
+    CHECK(state_of(plain) == MEM_COMMIT, "place: the pages are committed");
+    CHECK(unplace(plain, 2), "place: unmap");
+    CHECK(state_of(plain) == MEM_RESERVE, "place: back to a placeholder"); }
   { PUCHAR out1 = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
     PUCHAR out2 = (PUCHAR)va(NULL, (SIZE_T)32768 << 20, 0x20402000, XMEM_MAPPABLE, 0x4);
     ULONG_PTR oa[6], on = 6;

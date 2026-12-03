@@ -737,6 +737,64 @@ __declspec(dllexport) PVOID WINAPI XMemMapPhysicalPages(PVOID virtual_address, U
   return virtual_address;
 }
 
+__declspec(dllexport) PVOID WINAPI xmem_kit_place_pages(PVOID virtual_address, ULONG_PTR number_of_pages, PULONG_PTR page_array) {
+  PUCHAR page = (PUCHAR)virtual_address;
+  KIT_SPAN *span;
+  ULONG_PTR i;
+  BOOL ok = TRUE;
+  if (!page || !number_of_pages || !kit_ready()) {
+    SetLastError(!page || !number_of_pages ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
+    return NULL;
+  }
+  EnterCriticalSection(&g_lock);
+  span = kit_span_find(page);
+  if (!span || !kit_inside_span(span, page, number_of_pages)) {
+    kit_report_failure("xmem_kit_place_pages: address is not inside a known span", ERROR_INVALID_ADDRESS);
+    SetLastError(ERROR_INVALID_ADDRESS);
+    LeaveCriticalSection(&g_lock);
+    return NULL;
+  }
+  if (!span->InArena) {
+    ok = kit_map_run_outside(span, page, number_of_pages, page_array);
+  } else {
+    for (i = 0; i < number_of_pages && ok; i++) {
+      PUCHAR at = page + ((SIZE_T)i << KIT_PAGE_SHIFT);
+      ok = page_array ? kit_map_one(at, page_array[i]) : kit_unmap_page(at);
+    }
+  }
+  LeaveCriticalSection(&g_lock);
+  if (!ok) return NULL;
+  SetLastError(ERROR_SUCCESS);
+  return virtual_address;
+}
+
+__declspec(dllexport) BOOL WINAPI xmem_kit_unplace_pages(PVOID virtual_address, ULONG_PTR number_of_pages) {
+  PUCHAR page = (PUCHAR)virtual_address;
+  KIT_SPAN *span;
+  ULONG_PTR i;
+  BOOL ok = TRUE;
+  if (!page || !number_of_pages || !kit_ready()) {
+    SetLastError(!page || !number_of_pages ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
+  EnterCriticalSection(&g_lock);
+  span = kit_span_find(page);
+  if (!span || !kit_inside_span(span, page, number_of_pages)) {
+    SetLastError(ERROR_INVALID_ADDRESS);
+    LeaveCriticalSection(&g_lock);
+    return FALSE;
+  }
+  if (!span->InArena) {
+    ok = kit_map_run_outside(span, page, number_of_pages, NULL);
+  } else {
+    for (i = 0; i < number_of_pages && ok; i++) ok = kit_unmap_page(page + ((SIZE_T)i << KIT_PAGE_SHIFT));
+  }
+  LeaveCriticalSection(&g_lock);
+  if (!ok) return FALSE;
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
 __declspec(dllexport) BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID *virtual_address_array, ULONG_PTR number_of_pages, PULONG_PTR page_array) {
   ULONG_PTR i;
   BOOL ok = TRUE;

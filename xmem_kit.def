@@ -20,9 +20,11 @@ EXPORTS
     xmem_kit_is_physical_address
     xmem_kit_page_of_address
     xmem_kit_page_size
+    xmem_kit_place_pages
     xmem_kit_resolve
     xmem_kit_span_of
     xmem_kit_stats
+    xmem_kit_unplace_pages
     xmem_kit_window_adopt
     xmem_kit_window_adopt_stats
     xmem_kit_window_adopted_count
