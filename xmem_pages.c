@@ -7,7 +7,7 @@ BOOL kit_pfn_valid(ULONG_PTR pfn) {
 
 ULONG_PTR kit_pfn_index(ULONG_PTR pfn) {
   KIT_ROOT *r = kit_root_of_pfn(pfn);
-  return r ? pfn - r->PfnBase - 1 : 0;
+  return r ? pfn / KIT_PFN_GRANULE - r->PfnBase - 1 : 0;
 }
 
 static BOOL kit_arena_ready(void) {
@@ -25,7 +25,7 @@ static BOOL kit_take_from_span(KIT_SPAN *s, ULONG_PTR count, ULONG_PTR align, UL
     if (run < count) continue;
     for (k = 0; k < count; k++) {
       r->Occupied[base + start + k] = 1;
-      out[k] = r->PfnBase + base + start + k + 1;
+      out[k] = (r->PfnBase + base + start + k + 1) * KIT_PFN_GRANULE;
     }
     return TRUE;
   }
@@ -52,7 +52,7 @@ static BOOL kit_take_free_in(KIT_ROOT *r, ULONG_PTR count, ULONG_PTR align, ULON
       if (k < count) continue;
       for (k = 0; k < count; k++) {
         r->Occupied[slot + k] = 1;
-        out[k] = r->PfnBase + slot + k + 1;
+        out[k] = (r->PfnBase + slot + k + 1) * KIT_PFN_GRANULE;
       }
       return TRUE;
     }
